@@ -1,5 +1,8 @@
 # NexaPOS
 
+<img width="1536" height="1024" alt="Designer" src="https://github.com/user-attachments/assets/335fee38-b23d-4aab-86b3-8f5f9030cef7" />
+
+
 **Retail point-of-sale and store-management platform | Development sandbox**
 
 NexaPOS is a modular POS and retail operations project being developed for independent retailers, initially informed by Royal Foodland workflows. Its intended scope includes checkout, register control, product catalog, inventory, purchasing, administration, and operational reporting. The architecture is being designed to support multiple stores and registers in the future.
