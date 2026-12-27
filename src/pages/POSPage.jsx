@@ -15,6 +15,10 @@ export default function POSPage({
   onToggleOffline,
   onRegisterControl,
   onTransactionHistory,
+  productsLoading,
+  productsError,
+
+  unavailableCartItems = [],
 
   cart,
   subtotal,
@@ -70,7 +74,15 @@ export default function POSPage({
 
   const cashStillDue = Math.max(0, Number(roundedCashBalance.toFixed(2)));
 
-  const hasSale = Array.isArray(cart) && cart.length > 0 && Number(total) !== 0;
+  const hasUnavailableItems = unavailableCartItems.length > 0;
+
+  const hasSale =
+    Array.isArray(cart) &&
+    cart.length > 0 &&
+    Number(total) > 0 &&
+    !hasUnavailableItems &&
+    !productsLoading &&
+    !productsError;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#071525] text-white">
@@ -125,6 +137,26 @@ export default function POSPage({
         {/* CURRENT SALE */}
         <section className="flex w-[36%] min-w-[420px] flex-col border-r border-slate-800 bg-[#0a1829] p-4">
           <h2 className="mb-3 text-2xl font-bold">Current Sale</h2>
+
+          {unavailableCartItems.length > 0 && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-red-700 bg-red-950/30 p-4"
+            >
+              <div className="font-bold text-red-300">Product Unavailable</div>
+
+              <p className="mt-2 text-sm text-red-200">
+                One or more items in this transaction are no longer active.
+                Review the cart before completing payment.
+              </p>
+
+              <ul className="mt-3 list-inside list-disc text-sm text-amber-300">
+                {unavailableCartItems.map((item) => (
+                  <li key={item.id}>{item.name}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* CART */}
           <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
@@ -367,6 +399,18 @@ export default function POSPage({
             ))}
           </div>
 
+          {productsError && (
+            <div
+              role="alert"
+              className="mb-3 rounded-xl border border-red-800 bg-red-950/20 p-3 text-sm text-red-300"
+            >
+              {productsError}
+              <span className="block mt-1">
+                New sales are unavailable until the catalog reconnects.
+              </span>
+            </div>
+          )}
+
           {/* PRODUCTS OR LOTTERY */}
           <div className="grid min-h-0 flex-1 content-start grid-cols-4 gap-3 overflow-y-auto xl:grid-cols-5">
             {category === "Lottery"
@@ -507,7 +551,12 @@ export default function POSPage({
               {selectedTender === "Cash" && cashReceived > 0 && (
                 <button
                   type="button"
-                  disabled={!isSaleFullyPaid}
+                  disabled={
+                    !isSaleFullyPaid ||
+                    hasUnavailableItems ||
+                    productsLoading ||
+                    Boolean(productsError)
+                  }
                   onClick={onCompleteQuickCash}
                   className="mt-3 w-full rounded-xl bg-emerald-600 py-3 text-lg font-bold hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >

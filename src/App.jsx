@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Shell from "./components/Shell";
 import Header from "./components/Header";
 import LoginPage from "./pages/LoginPage";
@@ -26,7 +26,7 @@ import {
   CalendarCheck,
 } from "lucide-react";
 
-import { products } from "./data/products";
+import { getPOSProducts } from "./services/posProductService";
 import { categories } from "./data/categories";
 import { lotteryActions } from "./data/lotteryActions";
 import { cashDenominations } from "./data/cashDenominations";
@@ -59,7 +59,46 @@ export default function App() {
   });
   const [closingAmount, setClosingAmount] = useState("");
   const [category, setCategory] = useState("Popular");
+  const [products, setProducts] = useState([]);
+  const [productsLoading, setProductsLoading] = useState(true);
+  const [productsError, setProductsError] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadProducts() {
+      try {
+        setProductsLoading(true);
+        setProductsError("");
+
+        const databaseProducts = await getPOSProducts();
+
+        if (!cancelled) {
+          setProducts(databaseProducts);
+        }
+      } catch (error) {
+        console.error("Failed to load POS products:", error);
+
+        if (!cancelled) {
+          setProducts([]);
+          setProductsError(
+            "Unable to load products from the NexaPOS database.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setProductsLoading(false);
+        }
+      }
+    }
+
+    loadProducts();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [cart, setCart] = useState([]);
+  //const [unavailableCartItems, setUnavailableCartItems] = useState([]);
   const [search, setSearch] = useState("");
   const [lotteryAction, setLotteryAction] = useState(null);
   const [customAmount, setCustomAmount] = useState("");
@@ -423,6 +462,13 @@ export default function App() {
   );
 
   const saveTransaction = (finalPaymentLines) => {
+    if (productsLoading || productsError || unavailableCartItems.length > 0) {
+      return;
+    }
+    if (productsLoading || productsError) {
+      return;
+    }
+
     if (cart.length === 0) return;
 
     if (!Array.isArray(finalPaymentLines) || finalPaymentLines.length === 0) {
@@ -567,7 +613,14 @@ export default function App() {
       p.name.toLowerCase().includes(search.toLowerCase()),
   );
   const addProduct = (product) => {
-    if (product.restricted) return setAgeProduct(product);
+    if (productsLoading || productsError) {
+      return;
+    }
+
+    if (product.restricted) {
+      return setAgeProduct(product);
+    }
+
     setCart((current) => {
       const existing = current.find((item) => item.id === product.id);
       return existing
@@ -664,6 +717,14 @@ export default function App() {
   );
 
   const isSaleFullyPaid = cart.length > 0 && remainingBalance <= 0.001;
+
+  const unavailableCartItems = cart.filter((cartItem) => {
+    if (cartItem.special) return false;
+
+    return !products.some(
+      (product) => String(product.id) === String(cartItem.id),
+    );
+  });
 
   const creditSurchargeRate = posSettings.creditCardSurchargeEnabled
     ? posSettings.creditCardSurchargeRate
@@ -890,10 +951,71 @@ export default function App() {
   if (screen === "admin") {
     return (
       <AdminPage
-        onBack={() => {
+        onBack={async () => {
           setOrganizationSettings(getOrganizationSettings());
 
-          setScreen("control");
+          try {
+            setProductsLoading(true);
+            setProductsError("");
+
+            const updatedProducts = await getPOSProducts();
+
+            setProducts(updatedProducts);
+
+            //const unavailableItems = cart.filter((cartItem) => {
+            //  if (cartItem.special) return false;
+
+            //  return !updatedProducts.some(
+            //    (product) => String(product.id) === String(cartItem.id),
+            //  );
+            //});
+
+            //setUnavailableCartItems(unavailableItems);
+
+            // Update prices in the current cart only if
+            // no payment has already been applied.
+            if (paymentLines.length === 0) {
+              setCart((currentCart) =>
+                currentCart.map((cartItem) => {
+                  // Preserve lottery and special transactions.
+                  if (cartItem.special) {
+                    return cartItem;
+                  }
+
+                  const latestProduct = updatedProducts.find(
+                    (product) => String(product.id) === String(cartItem.id),
+                  );
+
+                  // Keep unavailable products in the cart for review.
+                  if (!latestProduct) {
+                    return cartItem;
+                  }
+
+                  // Update active product details and prices.
+                  return {
+                    ...cartItem,
+                    name: latestProduct.name,
+                    price: latestProduct.price,
+                    deposit: latestProduct.deposit,
+                    zeroRated: latestProduct.zeroRated,
+                    restricted: latestProduct.restricted,
+                    category: latestProduct.category,
+                    icon: latestProduct.icon,
+                  };
+                }),
+              );
+            }
+          } catch (error) {
+            console.error("Failed to refresh POS products:", error);
+
+            setProducts([]);
+            setProductsError(
+              "Unable to refresh products from the NexaPOS database.",
+            );
+          } finally {
+            setProductsLoading(false);
+            setScreen("control");
+          }
         }}
       />
     );
@@ -1806,6 +1928,9 @@ export default function App() {
     <POSPage
       storeName={activeStore.name}
       registerName={activeRegister.name}
+      productsLoading={productsLoading}
+      unavailableCartItems={unavailableCartItems}
+      productsError={productsError}
       offline={offline}
       onToggleOffline={() => setOffline((current) => !current)}
       onRegisterControl={() => setScreen("control")}
