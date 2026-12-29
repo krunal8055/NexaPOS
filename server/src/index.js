@@ -1371,9 +1371,183 @@ const allocateReceiptNumber = async (tx, storeId, registerId) => {
   return counter.lastNumber;
 };
 
-// CREATE SANDBOX CASH SALE RECORD
-// Inventory must already be completed.
-// This endpoint never processes a payment or deducts inventory.
+// Normalize product quantities for multi-product sale verification.
+// This helper does not modify inventory.
+const normalizeSaleInventoryItems = (items) => {
+  if (!Array.isArray(items) || items.length === 0 || items.length > 200) {
+    throw new Error("INVALID_SALE_ITEMS");
+  }
+
+  const quantities = new Map();
+
+  for (const item of items) {
+    if (
+      !item ||
+      typeof item.id !== "string" ||
+      !item.id.trim() ||
+      !Number.isInteger(item.qty) ||
+      item.qty <= 0 ||
+      item.qty > 1000000
+    ) {
+      throw new Error("INVALID_SALE_ITEMS");
+    }
+
+    const productId = item.id.trim();
+
+    const newQuantity = (quantities.get(productId) || 0) + item.qty;
+
+    if (newQuantity > 1000000) {
+      throw new Error("INVALID_SALE_ITEMS");
+    }
+
+    quantities.set(productId, newQuantity);
+  }
+
+  return [...quantities.entries()]
+    .map(([id, qty]) => ({ id, qty }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+};
+
+// Generate the same inventory fingerprint used by complete-sale.
+const createSaleInventoryHash = (items) => {
+  const normalizedItems = normalizeSaleInventoryItems(items);
+
+  return createHash("sha256")
+    .update(JSON.stringify(normalizedItems))
+    .digest("hex");
+};
+
+// Validate payment lines for sandbox sales.
+// This does not authorize or process payments.
+const validateSalePayments = (payments, expectedTotalCents) => {
+  if (
+    !Array.isArray(payments) ||
+    payments.length === 0 ||
+    payments.length > 10 ||
+    !Number.isSafeInteger(expectedTotalCents) ||
+    expectedTotalCents <= 0
+  ) {
+    throw new Error("INVALID_SALE_PAYMENTS");
+  }
+
+  const allowedMethods = ["Cash", "Debit", "Credit", "Gift Card"];
+
+  const paymentIds = new Set();
+  let totalAppliedCents = 0;
+
+  const validatedPayments = payments.map((payment) => {
+    if (
+      !payment ||
+      typeof payment.id !== "string" ||
+      !payment.id.trim() ||
+      paymentIds.has(payment.id) ||
+      !allowedMethods.includes(payment.method) ||
+      !isValidSaleMoney(payment.amountApplied) ||
+      !isValidSaleMoney(payment.amountTendered) ||
+      !isValidSaleMoney(payment.changeGiven ?? 0) ||
+      !isValidSaleMoney(payment.surchargeAmount ?? 0)
+    ) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    paymentIds.add(payment.id);
+
+    const appliedCents = saleMoneyToCents(payment.amountApplied);
+    const tenderedCents = saleMoneyToCents(payment.amountTendered);
+    const changeCents = saleMoneyToCents(payment.changeGiven ?? 0);
+    const surchargeCents = saleMoneyToCents(payment.surchargeAmount ?? 0);
+
+    // Canadian cash rounding can be positive or negative.
+    const roundingValue = payment.cashRounding ?? 0;
+
+    const validRounding =
+      (typeof roundingValue === "number" ||
+        typeof roundingValue === "string") &&
+      /^-?\d+(\.\d{1,2})?$/.test(String(roundingValue));
+
+    if (!validRounding) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    const cashRoundingCents = Math.round(Number(roundingValue) * 100);
+
+    if (
+      !Number.isSafeInteger(cashRoundingCents) ||
+      (payment.method !== "Cash" && cashRoundingCents !== 0) ||
+      Math.abs(cashRoundingCents) > 2
+    ) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    if (
+      appliedCents <= 0 ||
+      tenderedCents !==
+        appliedCents + surchargeCents + cashRoundingCents + changeCents
+    ) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    if (payment.method !== "Cash" && changeCents !== 0) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    if (payment.method !== "Credit" && surchargeCents !== 0) {
+      throw new Error("INVALID_SALE_PAYMENTS");
+    }
+
+    totalAppliedCents += appliedCents;
+
+    return {
+      id: payment.id,
+      method: payment.method,
+      amountAppliedCents: appliedCents,
+      amountTenderedCents: tenderedCents,
+      changeGivenCents: changeCents,
+      surchargeAmountCents: surchargeCents,
+      cashRoundingCents,
+    };
+  });
+
+  if (totalAppliedCents !== expectedTotalCents) {
+    throw new Error("PAYMENT_TOTAL_MISMATCH");
+  }
+
+  return validatedPayments;
+};
+
+// TEMPORARY: Validate sandbox payment calculations.
+// Remove after generalized sales API testing.
+app.post("/api/sales/validate-payments", (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({
+      message: "Sandbox validation is disabled in production.",
+    });
+  }
+
+  try {
+    const { payments, total } = req.body ?? {};
+
+    const totalCents = saleMoneyToCents(total);
+
+    const validatedPayments = validateSalePayments(payments, totalCents);
+
+    return res.json({
+      success: true,
+      totalCents,
+      payments: validatedPayments,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+});
+
+// CREATE GENERALIZED SANDBOX SALE
+// Inventory must already be completed under the same sale ID.
+// This endpoint records financial data but never deducts inventory
+// or authorizes a real payment.
 app.post("/api/sales", async (req, res) => {
   if (process.env.NODE_ENV === "production") {
     return res.status(403).json({
@@ -1388,9 +1562,8 @@ app.post("/api/sales", async (req, res) => {
     registerId,
     registerName,
     cashier,
-    productId,
-    quantity,
-    amountApplied,
+    items,
+    payments,
   } = req.body ?? {};
 
   const validText = (value) =>
@@ -1403,20 +1576,238 @@ app.post("/api/sales", async (req, res) => {
     !validText(storeName) ||
     !validText(registerId) ||
     !validText(registerName) ||
-    !validText(cashier) ||
-    !validText(productId) ||
-    quantity !== 1 ||
-    !isValidSaleMoney(amountApplied)
+    !validText(cashier)
   ) {
     return res.status(400).json({
-      message: "Invalid sandbox sale details.",
+      message: "Invalid sale reference, store, register, or cashier.",
     });
   }
+
+  let normalizedItems;
+
+  try {
+    normalizedItems = normalizeSaleInventoryItems(items);
+  } catch {
+    return res.status(400).json({
+      message: "Invalid sale products or quantities.",
+    });
+  }
+
+  const centsToMoney = (cents) => (cents / 100).toFixed(2);
 
   try {
     const result = await prisma.$transaction(
       async (tx) => {
-        // Prevent recording the same sale twice.
+        // Verify inventory was completed for the original sale ID.
+        const inventorySale = await tx.inventorySale.findUnique({
+          where: { id: saleId },
+        });
+
+        if (!inventorySale || inventorySale.status !== "COMPLETED") {
+          throw new Error("INVENTORY_NOT_COMPLETED");
+        }
+
+        const expectedHash = createSaleInventoryHash(normalizedItems);
+
+        if (inventorySale.payloadHash !== expectedHash) {
+          throw new Error("INVENTORY_MISMATCH");
+        }
+
+        const productIds = normalizedItems.map((item) => item.id);
+
+        const products = await tx.product.findMany({
+          where: {
+            id: { in: productIds },
+          },
+          include: {
+            department: true,
+            category: true,
+          },
+        });
+
+        if (products.length !== normalizedItems.length) {
+          throw new Error("PRODUCT_NOT_FOUND");
+        }
+
+        const productMap = new Map(
+          products.map((product) => [product.id, product]),
+        );
+
+        // Verify recorded deductions for inventory-tracked products.
+        const movements = await tx.inventoryMovement.findMany({
+          where: {
+            saleId,
+            type: "SALE",
+          },
+        });
+
+        const expectedMovements = normalizedItems
+          .filter((item) => productMap.get(item.id).trackInventory)
+          .map((item) => ({
+            productId: item.id,
+            quantity: -item.qty,
+          }))
+          .sort((a, b) => a.productId.localeCompare(b.productId));
+
+        const actualMovements = movements
+          .map((movement) => ({
+            productId: movement.productId,
+            quantity: movement.quantity,
+          }))
+          .sort((a, b) => a.productId.localeCompare(b.productId));
+
+        if (
+          JSON.stringify(expectedMovements) !== JSON.stringify(actualMovements)
+        ) {
+          throw new Error("INVENTORY_MISMATCH");
+        }
+
+        // Calculate financial totals using current database prices.
+        // This is for sandbox testing, not historical-price recovery.
+        let subtotalCents = 0;
+        let depositsCents = 0;
+        let taxableCents = 0;
+
+        const calculatedItems = normalizedItems.map((item) => {
+          const product = productMap.get(item.id);
+
+          const unitPriceCents = saleMoneyToCents(product.price.toString());
+
+          const unitDepositCents = saleMoneyToCents(product.deposit.toString());
+
+          const lineSubtotalCents = unitPriceCents * item.qty;
+          const lineDepositCents = unitDepositCents * item.qty;
+
+          subtotalCents += lineSubtotalCents;
+          depositsCents += lineDepositCents;
+
+          if (!product.zeroRated && product.taxable) {
+            taxableCents += lineSubtotalCents;
+          }
+
+          return {
+            product,
+            quantity: item.qty,
+            unitPriceCents,
+            lineSubtotalCents,
+            lineDepositCents,
+            taxable: !product.zeroRated && product.taxable,
+          };
+        });
+
+        // Match NexaPOS's current aggregate HST calculation.
+        const taxCents = Math.round(taxableCents * 0.13);
+
+        // Allocate aggregate tax to lines without losing a cent.
+        let allocatedTaxCents = 0;
+
+        const taxableLines = calculatedItems.filter((item) => item.taxable);
+
+        const lastTaxableLine = taxableLines.at(-1);
+
+        const saleItems = calculatedItems.map((item) => {
+          let lineTaxCents = 0;
+
+          if (item.taxable) {
+            if (item === lastTaxableLine) {
+              lineTaxCents = taxCents - allocatedTaxCents;
+            } else {
+              lineTaxCents = Math.round(item.lineSubtotalCents * 0.13);
+
+              allocatedTaxCents += lineTaxCents;
+            }
+          }
+
+          const lineTotalCents =
+            item.lineSubtotalCents + item.lineDepositCents + lineTaxCents;
+
+          return {
+            productId: item.product.id,
+            productName: item.product.name,
+            sku: item.product.sku,
+            barcode: item.product.barcode,
+            department: item.product.department?.name ?? null,
+            category: item.product.category?.name ?? null,
+
+            quantity: item.quantity,
+            unitPrice: centsToMoney(item.unitPriceCents),
+            unitCost: item.product.cost,
+
+            lineSubtotal: centsToMoney(item.lineSubtotalCents),
+            lineTax: centsToMoney(lineTaxCents),
+            lineDeposit: centsToMoney(item.lineDepositCents),
+            lineTotal: centsToMoney(lineTotalCents),
+
+            zeroRated: item.product.zeroRated,
+            trackInventory: item.product.trackInventory,
+          };
+        });
+
+        const baseTotalCents = subtotalCents + depositsCents + taxCents;
+
+        // Validate all payment lines against the calculated sale total.
+        const validatedPayments = validateSalePayments(
+          payments,
+          baseTotalCents,
+        );
+
+        const paymentMethods = [
+          ...new Set(validatedPayments.map((payment) => payment.method)),
+        ];
+
+        const paymentMethod =
+          paymentMethods.length === 1 ? paymentMethods[0] : "Mixed Tender";
+
+        const creditSurchargeCents = validatedPayments.reduce(
+          (sum, payment) => sum + payment.surchargeAmountCents,
+          0,
+        );
+
+        const cashRoundingCents = validatedPayments.reduce(
+          (sum, payment) => sum + payment.cashRoundingCents,
+          0,
+        );
+
+        const totalTenderedCents = validatedPayments.reduce(
+          (sum, payment) => sum + payment.amountTenderedCents,
+          0,
+        );
+
+        const changeGivenCents = validatedPayments.reduce(
+          (sum, payment) => sum + payment.changeGivenCents,
+          0,
+        );
+
+        const totalChargedCents =
+          baseTotalCents + creditSurchargeCents + cashRoundingCents;
+
+        if (
+          totalChargedCents <= 0 ||
+          totalTenderedCents - changeGivenCents !== totalChargedCents
+        ) {
+          throw new Error("PAYMENT_TOTAL_MISMATCH");
+        }
+
+        // Build the complete financial snapshot.
+        const salePayments = validatedPayments.map((payment) => ({
+          id: payment.id,
+          method: payment.method,
+
+          // These are simulated sandbox payments, not terminal approvals.
+          status: "Simulated",
+
+          amountApplied: centsToMoney(payment.amountAppliedCents),
+
+          amountTendered: centsToMoney(payment.amountTenderedCents),
+
+          changeGiven: centsToMoney(payment.changeGivenCents),
+
+          surchargeAmount: centsToMoney(payment.surchargeAmountCents),
+
+          cashRounding: centsToMoney(payment.cashRoundingCents),
+        }));
+
+        // Check duplicate sale IDs before allocating a receipt.
         const existing = await tx.sale.findUnique({
           where: { id: saleId },
           include: {
@@ -1426,17 +1817,46 @@ app.post("/api/sales", async (req, res) => {
         });
 
         if (existing) {
-          const sameRequest =
-            existing.storeId === storeId &&
-            existing.registerId === registerId &&
-            existing.paymentMethod === "Cash" &&
-            existing.items?.length === 1 &&
-            existing.items[0]?.productId === productId &&
-            existing.items[0]?.quantity === quantity &&
-            saleMoneyToCents(existing.totalAmountApplied.toString()) ===
-              saleMoneyToCents(amountApplied);
+          const sameItems =
+            JSON.stringify(
+              existing.items
+                .map((item) => ({
+                  id: item.productId,
+                  qty: item.quantity,
+                }))
+                .sort((a, b) => a.id.localeCompare(b.id)),
+            ) === JSON.stringify(normalizedItems);
 
-          if (!sameRequest) {
+          const normalizePaymentsForComparison = (lines) =>
+            lines
+              .map((line) => ({
+                id: line.id,
+                method: line.method,
+                applied: saleMoneyToCents(line.amountApplied.toString()),
+                tendered: saleMoneyToCents(line.amountTendered.toString()),
+                change: saleMoneyToCents(line.changeGiven.toString()),
+                surcharge: saleMoneyToCents(line.surchargeAmount.toString()),
+                rounding: Math.round(Number(line.cashRounding) * 100),
+              }))
+              .sort((a, b) => a.id.localeCompare(b.id));
+
+          const samePayments =
+            JSON.stringify(
+              normalizePaymentsForComparison(existing.payments),
+            ) === JSON.stringify(normalizePaymentsForComparison(salePayments));
+
+          const sameDetails =
+            existing.storeId === storeId &&
+            existing.storeName === storeName &&
+            existing.registerId === registerId &&
+            existing.registerName === registerName &&
+            existing.cashier === cashier &&
+            existing.paymentMethod === paymentMethod &&
+            saleMoneyToCents(existing.total.toString()) === totalChargedCents &&
+            sameItems &&
+            samePayments;
+
+          if (!sameDetails) {
             throw new Error("SALE_DETAILS_CONFLICT");
           }
 
@@ -1446,70 +1866,7 @@ app.post("/api/sales", async (req, res) => {
           };
         }
 
-        // Inventory must have been processed previously.
-        const inventorySale = await tx.inventorySale.findUnique({
-          where: { id: saleId },
-        });
-
-        if (!inventorySale || inventorySale.status !== "COMPLETED") {
-          throw new Error("INVENTORY_NOT_COMPLETED");
-        }
-
-        const movements = await tx.inventoryMovement.findMany({
-          where: { saleId },
-        });
-
-        if (
-          movements.length !== 1 ||
-          movements[0].productId !== productId ||
-          movements[0].quantity !== -1 ||
-          movements[0].type !== "SALE"
-        ) {
-          throw new Error("INVENTORY_MISMATCH");
-        }
-
-        // Verify the original inventory request fingerprint.
-        const expectedHash = createHash("sha256")
-          .update(JSON.stringify([{ id: productId, qty: 1 }]))
-          .digest("hex");
-
-        if (inventorySale.payloadHash !== expectedHash) {
-          throw new Error("INVENTORY_MISMATCH");
-        }
-
-        const product = await tx.product.findUnique({
-          where: { id: productId },
-          include: {
-            department: true,
-            category: true,
-          },
-        });
-
-        if (!product) {
-          throw new Error("PRODUCT_NOT_FOUND");
-        }
-
-        // Sandbox calculation using the current product configuration.
-        // Historical price snapshots will be supported in the full API.
-        const subtotalCents = saleMoneyToCents(product.price.toString());
-        const depositCents = saleMoneyToCents(product.deposit.toString());
-
-        const taxCents = product.zeroRated
-          ? 0
-          : Math.round(subtotalCents * 0.13);
-
-        const totalCents = subtotalCents + depositCents + taxCents;
-
-        const cashTotalCents = Math.round(totalCents / 5) * 5;
-        const appliedCents = saleMoneyToCents(amountApplied);
-
-        if (appliedCents !== totalCents) {
-          throw new Error("PAYMENT_TOTAL_MISMATCH");
-        }
-
-        const centsToMoney = (cents) => (cents / 100).toFixed(2);
-
-        // Allocate receipt inside the same database transaction.
+        // Receipt allocation and financial persistence are atomic.
         const receiptNumber = await allocateReceiptNumber(
           tx,
           storeId,
@@ -1532,57 +1889,30 @@ app.post("/api/sales", async (req, res) => {
 
             subtotal: centsToMoney(subtotalCents),
             tax: centsToMoney(taxCents),
-            deposits: centsToMoney(depositCents),
+            deposits: centsToMoney(depositsCents),
 
-            baseTotal: centsToMoney(totalCents),
-            creditSurcharge: "0.00",
-            cashRounding: centsToMoney(cashTotalCents - totalCents),
+            baseTotal: centsToMoney(baseTotalCents),
 
-            total: centsToMoney(cashTotalCents),
-            totalAmountApplied: centsToMoney(appliedCents),
-            totalAmountTendered: centsToMoney(cashTotalCents),
-            changeGiven: "0.00",
+            creditSurcharge: centsToMoney(creditSurchargeCents),
 
-            paymentMethod: "Cash",
+            cashRounding: centsToMoney(cashRoundingCents),
+
+            total: centsToMoney(totalChargedCents),
+
+            totalAmountApplied: centsToMoney(baseTotalCents),
+
+            totalAmountTendered: centsToMoney(totalTenderedCents),
+
+            changeGiven: centsToMoney(changeGivenCents),
+
+            paymentMethod,
 
             items: {
-              create: [
-                {
-                  productId,
-                  productName: product.name,
-                  sku: product.sku,
-                  barcode: product.barcode,
-                  department: product.department?.name ?? null,
-                  category: product.category?.name ?? null,
-
-                  quantity: 1,
-                  unitPrice: product.price,
-                  unitCost: product.cost,
-
-                  lineSubtotal: centsToMoney(subtotalCents),
-                  lineTax: centsToMoney(taxCents),
-                  lineDeposit: centsToMoney(depositCents),
-                  lineTotal: centsToMoney(totalCents),
-
-                  zeroRated: product.zeroRated,
-                  trackInventory: product.trackInventory,
-                },
-              ],
+              create: saleItems,
             },
 
             payments: {
-              create: [
-                {
-                  id: `PAY-${randomUUID()}`,
-                  method: "Cash",
-                  status: "Approved",
-
-                  amountApplied: centsToMoney(appliedCents),
-                  amountTendered: centsToMoney(cashTotalCents),
-                  changeGiven: "0.00",
-                  cashRounding: centsToMoney(cashTotalCents - totalCents),
-                },
-              ],
+              create: salePayments,
             },
           },
 
@@ -1610,30 +1940,89 @@ app.post("/api/sales", async (req, res) => {
     });
   } catch (error) {
     const knownErrors = {
-      SALE_DETAILS_CONFLICT:
-        "This sale ID already exists with different transaction details.",
-      INVENTORY_NOT_COMPLETED: "Inventory has not been completed.",
-      INVENTORY_MISMATCH: "Inventory movements do not match this sale.",
-      PRODUCT_NOT_FOUND: "Product was not found.",
-      PAYMENT_TOTAL_MISMATCH: "Payment does not match the sale total.",
+      INVALID_SALE_ITEMS: [400, "Invalid sale items."],
+      INVALID_SALE_AMOUNT: [400, "Invalid financial amount."],
+      INVALID_SALE_PAYMENTS: [400, "Invalid payment details."],
+
+      INVENTORY_NOT_COMPLETED: [409, "Inventory processing has not completed."],
+
+      INVENTORY_MISMATCH: [409, "Inventory does not match the sale."],
+
+      PRODUCT_NOT_FOUND: [404, "A sale product was not found."],
+
+      PAYMENT_TOTAL_MISMATCH: [409, "Payments do not match the sale total."],
+
+      SALE_DETAILS_CONFLICT: [
+        409,
+        "This sale ID already exists with different details.",
+      ],
     };
 
     if (knownErrors[error.message]) {
-      return res.status(409).json({
-        message: knownErrors[error.message],
-      });
+      const [status, message] = knownErrors[error.message];
+
+      return res.status(status).json({ message });
     }
 
     if (error.code === "P2002" || error.code === "P2034") {
       return res.status(409).json({
-        message: "Concurrent or duplicate sale detected. Verify sale status.",
+        message:
+          "Concurrent or duplicate sale detected. Verify the sale status.",
       });
     }
 
-    console.error("Sales creation failed:", error);
+    console.error("Generalized sales creation failed:", error);
 
     return res.status(500).json({
       message: "Unable to save sale.",
+    });
+  }
+});
+
+// CHECK FINANCIAL SALE STATUS
+// Read-only: does not create sales or modify inventory.
+app.get("/api/sales/:saleId", async (req, res) => {
+  try {
+    const { saleId } = req.params;
+
+    if (
+      typeof saleId !== "string" ||
+      !/^SALE-[A-Za-z0-9-]{8,95}$/.test(saleId)
+    ) {
+      return res.status(400).json({
+        message: "Invalid sale ID.",
+      });
+    }
+
+    const sale = await prisma.sale.findUnique({
+      where: {
+        id: saleId,
+      },
+      include: {
+        items: true,
+        payments: true,
+      },
+    });
+
+    if (!sale) {
+      return res.json({
+        saleId,
+        status: "NOT_FOUND",
+        recorded: false,
+      });
+    }
+
+    return res.json({
+      saleId,
+      status: sale.status,
+      recorded: true,
+      sale,
+    });
+  } catch (error) {
+    console.error("Financial sale lookup failed:", error);
+
+    return res.status(500).json({
+      message: "Unable to verify financial sale status.",
     });
   }
 });

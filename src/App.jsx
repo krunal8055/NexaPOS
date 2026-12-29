@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 
 import { getPOSProducts } from "./services/posProductService";
+import { getSaleStatus } from "./services/salesService";
 import { categories } from "./data/categories";
 import { lotteryActions } from "./data/lotteryActions";
 import { cashDenominations } from "./data/cashDenominations";
@@ -404,6 +405,33 @@ export default function App() {
         throw new Error("Sale ID mismatch during recovery assessment.");
       }
 
+      // Check whether PostgreSQL already contains the financial sale.
+      const financialStatus = await getSaleStatus(snapshot.saleId);
+
+      if (financialStatus.recorded === true) {
+        setRecoveryStatus({
+          saleId: snapshot.saleId,
+          status: "FINANCIAL_SALE_RECORDED",
+          inventoryStatus: result.status,
+          canRetry: false,
+        });
+
+        setCheckoutError(
+          "This sale is already recorded in PostgreSQL. " +
+            "Do not process another payment or create another sale. " +
+            "Verify inventory and local transaction history before reconciliation.",
+        );
+
+        return;
+      }
+
+      if (
+        financialStatus.recorded !== false ||
+        financialStatus.status !== "NOT_FOUND"
+      ) {
+        throw new Error("Unexpected financial sale status.");
+      }
+
       if (result.status === "COMPLETED" && result.processed === true) {
         // Inventory is already processed.
         // Never submit another inventory deduction from this recovery state.
@@ -642,6 +670,26 @@ export default function App() {
       // This function also checks the inventory movements.
       await verifyCompletedInventorySale(snapshot);
 
+      // Recheck PostgreSQL financial records before local reconciliation.
+      const financialStatus = await getSaleStatus(snapshot.saleId);
+
+      if (financialStatus.recorded === true) {
+        throw new Error(
+          "This sale is already recorded in PostgreSQL. " +
+            "Do not create another financial record. " +
+            "Database-to-local history reconciliation is required.",
+        );
+      }
+
+      if (
+        financialStatus.recorded !== false ||
+        financialStatus.status !== "NOT_FOUND"
+      ) {
+        throw new Error(
+          "Financial sale status is uncertain. Reconciliation stopped.",
+        );
+      }
+
       // Read the latest transaction history.
       const currentTransactions = JSON.parse(
         localStorage.getItem("nexapos-transactions") || "[]",
@@ -780,6 +828,26 @@ export default function App() {
         throw new Error(
           "Inventory is already processed or its status is uncertain. " +
             "Do not retry inventory. Manual reconciliation is required.",
+        );
+      }
+
+      // Verify the financial sale has not already been recorded.
+      const financialStatus = await getSaleStatus(snapshot.saleId);
+
+      if (financialStatus.recorded === true) {
+        throw new Error(
+          "This sale already exists in PostgreSQL financial records. " +
+            "Inventory recovery has been stopped. Manual reconciliation is required.",
+        );
+      }
+
+      if (
+        financialStatus.recorded !== false ||
+        financialStatus.status !== "NOT_FOUND"
+      ) {
+        throw new Error(
+          "Financial sale status could not be confirmed. " +
+            "Recovery has been stopped.",
         );
       }
 
