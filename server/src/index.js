@@ -4,7 +4,7 @@ import cors from "cors";
 import { PrismaClient } from "../generated/client/index.js";
 import { PrismaPg } from "@prisma/adapter-pg";
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const app = express();
 const PORT = 3001;
@@ -1301,6 +1301,369 @@ app.get("/api/inventory/sale-status/:saleId", async (req, res) => {
 
     return res.status(500).json({
       message: "Unable to verify inventory sale status.",
+    });
+  }
+});
+
+// Validate a non-negative monetary amount with at most two decimal places.
+const isValidSaleMoney = (value) => {
+  if (typeof value !== "number" && typeof value !== "string") {
+    return false;
+  }
+
+  const text = String(value).trim();
+
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) {
+    return false;
+  }
+
+  const amount = Number(text);
+
+  return Number.isFinite(amount) && amount <= 9999999999.99;
+};
+
+// Convert validated money to integer cents for safe comparisons.
+const saleMoneyToCents = (value) => {
+  if (!isValidSaleMoney(value)) {
+    throw new Error("INVALID_SALE_AMOUNT");
+  }
+
+  return Math.round(Number(value) * 100);
+};
+
+// Allocate the next receipt number inside an existing Prisma transaction.
+// This helper must only be called from a transaction that also saves the sale.
+const allocateReceiptNumber = async (tx, storeId, registerId) => {
+  if (
+    typeof storeId !== "string" ||
+    !storeId.trim() ||
+    typeof registerId !== "string" ||
+    !registerId.trim()
+  ) {
+    throw new Error("INVALID_REGISTER_REFERENCE");
+  }
+
+  const counter = await tx.receiptCounter.upsert({
+    where: {
+      storeId_registerId: {
+        storeId,
+        registerId,
+      },
+    },
+
+    create: {
+      storeId,
+      registerId,
+      lastNumber: 1,
+    },
+
+    update: {
+      lastNumber: {
+        increment: 1,
+      },
+    },
+
+    select: {
+      lastNumber: true,
+    },
+  });
+
+  return counter.lastNumber;
+};
+
+// CREATE SANDBOX CASH SALE RECORD
+// Inventory must already be completed.
+// This endpoint never processes a payment or deducts inventory.
+app.post("/api/sales", async (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({
+      message: "Sandbox sales recording is disabled in production.",
+    });
+  }
+
+  const {
+    saleId,
+    storeId,
+    storeName,
+    registerId,
+    registerName,
+    cashier,
+    productId,
+    quantity,
+    amountApplied,
+  } = req.body ?? {};
+
+  const validText = (value) =>
+    typeof value === "string" && value.trim().length > 0 && value.length <= 200;
+
+  if (
+    !validText(saleId) ||
+    !/^SALE-[A-Za-z0-9-]{8,95}$/.test(saleId) ||
+    !validText(storeId) ||
+    !validText(storeName) ||
+    !validText(registerId) ||
+    !validText(registerName) ||
+    !validText(cashier) ||
+    !validText(productId) ||
+    quantity !== 1 ||
+    !isValidSaleMoney(amountApplied)
+  ) {
+    return res.status(400).json({
+      message: "Invalid sandbox sale details.",
+    });
+  }
+
+  try {
+    const result = await prisma.$transaction(
+      async (tx) => {
+        // Prevent recording the same sale twice.
+        const existing = await tx.sale.findUnique({
+          where: { id: saleId },
+          include: {
+            items: true,
+            payments: true,
+          },
+        });
+
+        if (existing) {
+          const sameRequest =
+            existing.storeId === storeId &&
+            existing.registerId === registerId &&
+            existing.paymentMethod === "Cash" &&
+            existing.items?.length === 1 &&
+            existing.items[0]?.productId === productId &&
+            existing.items[0]?.quantity === quantity &&
+            saleMoneyToCents(existing.totalAmountApplied.toString()) ===
+              saleMoneyToCents(amountApplied);
+
+          if (!sameRequest) {
+            throw new Error("SALE_DETAILS_CONFLICT");
+          }
+
+          return {
+            alreadyRecorded: true,
+            sale: existing,
+          };
+        }
+
+        // Inventory must have been processed previously.
+        const inventorySale = await tx.inventorySale.findUnique({
+          where: { id: saleId },
+        });
+
+        if (!inventorySale || inventorySale.status !== "COMPLETED") {
+          throw new Error("INVENTORY_NOT_COMPLETED");
+        }
+
+        const movements = await tx.inventoryMovement.findMany({
+          where: { saleId },
+        });
+
+        if (
+          movements.length !== 1 ||
+          movements[0].productId !== productId ||
+          movements[0].quantity !== -1 ||
+          movements[0].type !== "SALE"
+        ) {
+          throw new Error("INVENTORY_MISMATCH");
+        }
+
+        // Verify the original inventory request fingerprint.
+        const expectedHash = createHash("sha256")
+          .update(JSON.stringify([{ id: productId, qty: 1 }]))
+          .digest("hex");
+
+        if (inventorySale.payloadHash !== expectedHash) {
+          throw new Error("INVENTORY_MISMATCH");
+        }
+
+        const product = await tx.product.findUnique({
+          where: { id: productId },
+          include: {
+            department: true,
+            category: true,
+          },
+        });
+
+        if (!product) {
+          throw new Error("PRODUCT_NOT_FOUND");
+        }
+
+        // Sandbox calculation using the current product configuration.
+        // Historical price snapshots will be supported in the full API.
+        const subtotalCents = saleMoneyToCents(product.price.toString());
+        const depositCents = saleMoneyToCents(product.deposit.toString());
+
+        const taxCents = product.zeroRated
+          ? 0
+          : Math.round(subtotalCents * 0.13);
+
+        const totalCents = subtotalCents + depositCents + taxCents;
+
+        const cashTotalCents = Math.round(totalCents / 5) * 5;
+        const appliedCents = saleMoneyToCents(amountApplied);
+
+        if (appliedCents !== totalCents) {
+          throw new Error("PAYMENT_TOTAL_MISMATCH");
+        }
+
+        const centsToMoney = (cents) => (cents / 100).toFixed(2);
+
+        // Allocate receipt inside the same database transaction.
+        const receiptNumber = await allocateReceiptNumber(
+          tx,
+          storeId,
+          registerId,
+        );
+
+        const sale = await tx.sale.create({
+          data: {
+            id: saleId,
+            receiptNumber,
+
+            storeId,
+            storeName,
+            registerId,
+            registerName,
+            cashier,
+
+            status: "COMPLETED",
+            completedAt: new Date(),
+
+            subtotal: centsToMoney(subtotalCents),
+            tax: centsToMoney(taxCents),
+            deposits: centsToMoney(depositCents),
+
+            baseTotal: centsToMoney(totalCents),
+            creditSurcharge: "0.00",
+            cashRounding: centsToMoney(cashTotalCents - totalCents),
+
+            total: centsToMoney(cashTotalCents),
+            totalAmountApplied: centsToMoney(appliedCents),
+            totalAmountTendered: centsToMoney(cashTotalCents),
+            changeGiven: "0.00",
+
+            paymentMethod: "Cash",
+
+            items: {
+              create: [
+                {
+                  productId,
+                  productName: product.name,
+                  sku: product.sku,
+                  barcode: product.barcode,
+                  department: product.department?.name ?? null,
+                  category: product.category?.name ?? null,
+
+                  quantity: 1,
+                  unitPrice: product.price,
+                  unitCost: product.cost,
+
+                  lineSubtotal: centsToMoney(subtotalCents),
+                  lineTax: centsToMoney(taxCents),
+                  lineDeposit: centsToMoney(depositCents),
+                  lineTotal: centsToMoney(totalCents),
+
+                  zeroRated: product.zeroRated,
+                  trackInventory: product.trackInventory,
+                },
+              ],
+            },
+
+            payments: {
+              create: [
+                {
+                  id: `PAY-${randomUUID()}`,
+                  method: "Cash",
+                  status: "Approved",
+
+                  amountApplied: centsToMoney(appliedCents),
+                  amountTendered: centsToMoney(cashTotalCents),
+                  changeGiven: "0.00",
+                  cashRounding: centsToMoney(cashTotalCents - totalCents),
+                },
+              ],
+            },
+          },
+
+          include: {
+            items: true,
+            payments: true,
+          },
+        });
+
+        return {
+          alreadyRecorded: false,
+          sale,
+        };
+      },
+      {
+        isolationLevel: "Serializable",
+        maxWait: 5000,
+        timeout: 10000,
+      },
+    );
+
+    return res.status(result.alreadyRecorded ? 200 : 201).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    const knownErrors = {
+      SALE_DETAILS_CONFLICT:
+        "This sale ID already exists with different transaction details.",
+      INVENTORY_NOT_COMPLETED: "Inventory has not been completed.",
+      INVENTORY_MISMATCH: "Inventory movements do not match this sale.",
+      PRODUCT_NOT_FOUND: "Product was not found.",
+      PAYMENT_TOTAL_MISMATCH: "Payment does not match the sale total.",
+    };
+
+    if (knownErrors[error.message]) {
+      return res.status(409).json({
+        message: knownErrors[error.message],
+      });
+    }
+
+    if (error.code === "P2002" || error.code === "P2034") {
+      return res.status(409).json({
+        message: "Concurrent or duplicate sale detected. Verify sale status.",
+      });
+    }
+
+    console.error("Sales creation failed:", error);
+
+    return res.status(500).json({
+      message: "Unable to save sale.",
+    });
+  }
+});
+
+// GET SALES FROM POSTGRESQL
+app.get("/api/sales", async (req, res) => {
+  try {
+    const sales = await prisma.sale.findMany({
+      include: {
+        items: true,
+        payments: true,
+      },
+
+      orderBy: {
+        createdAt: "desc",
+      },
+
+      take: 100,
+    });
+
+    return res.json({
+      success: true,
+      sales,
+    });
+  } catch (error) {
+    console.error("Failed to retrieve sales:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve sales.",
     });
   }
 });

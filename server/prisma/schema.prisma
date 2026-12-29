@@ -115,3 +115,127 @@ model InventorySale {
 
   createdAt DateTime @default(now())
 }
+
+model Sale {
+  id             String   @id
+  receiptNumber  Int
+
+  // Original transaction information
+  storeId        String
+  storeName      String
+  registerId     String
+  registerName   String
+  cashier        String
+
+  // Transaction lifecycle
+  status         String   @default("COMPLETED")
+  createdAt      DateTime @default(now())
+  completedAt    DateTime?
+
+  // Financial totals
+  subtotal       Decimal  @db.Decimal(12, 2)
+  tax            Decimal  @db.Decimal(12, 2)
+  deposits       Decimal  @db.Decimal(12, 2)
+
+  baseTotal      Decimal  @db.Decimal(12, 2)
+  creditSurcharge Decimal @default(0) @db.Decimal(12, 2)
+  cashRounding   Decimal  @default(0) @db.Decimal(12, 2)
+
+  total          Decimal  @db.Decimal(12, 2)
+
+  totalAmountApplied  Decimal @db.Decimal(12, 2)
+  totalAmountTendered Decimal @db.Decimal(12, 2)
+  changeGiven         Decimal @default(0) @db.Decimal(12, 2)
+
+  // Payment summary
+  paymentMethod  String
+
+  // Relationships
+  items          SaleItem[]
+  payments       SalePayment[]
+
+  // Receipt numbers are unique within each store and register.
+  @@unique([storeId, registerId, receiptNumber])
+
+  @@index([createdAt])
+  @@index([storeId, registerId])
+  @@index([status])
+}
+
+model SaleItem {
+  id           String @id @default(cuid())
+
+  saleId       String
+  sale         Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  // Product snapshot
+  productId    String?
+  productName  String
+  sku          String?
+  barcode      String?
+
+  // Classification
+  department   String?
+  category     String?
+  itemType     String?
+
+  // Historical selling information
+  quantity     Int
+  unitPrice    Decimal @db.Decimal(12, 2)
+  unitCost     Decimal? @db.Decimal(12, 2)
+
+  lineSubtotal Decimal @db.Decimal(12, 2)
+  lineTax      Decimal @default(0) @db.Decimal(12, 2)
+  lineDeposit  Decimal @default(0) @db.Decimal(12, 2)
+  lineTotal    Decimal @db.Decimal(12, 2)
+
+  // Tax and inventory flags
+  zeroRated      Boolean @default(false)
+  trackInventory Boolean @default(true)
+
+  @@index([saleId])
+  @@index([productId])
+}
+
+model SalePayment {
+  id           String @id
+
+  saleId       String
+  sale         Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  // Cash, Debit, Credit, Gift Card
+  method       String
+  status       String @default("PENDING")
+
+  amountApplied  Decimal @db.Decimal(12, 2)
+  amountTendered Decimal @db.Decimal(12, 2)
+  changeGiven    Decimal @default(0) @db.Decimal(12, 2)
+
+  // Credit surcharge
+  surchargeRate   Decimal @default(0) @db.Decimal(8, 5)
+  surchargeAmount Decimal @default(0) @db.Decimal(12, 2)
+
+  // Cash rounding
+  cashRounding Decimal @default(0) @db.Decimal(12, 2)
+
+  // External payment terminal reference
+  providerReference String?
+  authorizationCode String?
+
+  createdAt DateTime @default(now())
+
+  @@index([saleId])
+  @@index([method])
+  @@index([providerReference])
+}
+
+model ReceiptCounter {
+  id         String @id @default(cuid())
+
+  storeId    String
+  registerId String
+
+  lastNumber Int @default(0)
+
+  @@unique([storeId, registerId])
+}
