@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   CalendarDays,
@@ -8,6 +8,78 @@ import {
   Search,
   X,
 } from "lucide-react";
+
+import { getSales } from "../services/salesService";
+
+// Convert PostgreSQL sales into the existing Transaction History format.
+// Read-only: does not modify database or localStorage records.
+const mapDatabaseSaleToTransaction = (sale) => {
+  return {
+    id: sale.id,
+    receiptNumber: sale.receiptNumber,
+
+    date: sale.completedAt || sale.createdAt,
+
+    cashier: sale.cashier,
+
+    storeId: sale.storeId,
+    store: sale.storeName,
+
+    registerId: sale.registerId,
+    register: sale.registerName,
+
+    paymentMethod: sale.paymentMethod,
+
+    items: (sale.items || []).map((item) => ({
+      id: item.productId || item.id,
+      databaseId: item.productId,
+
+      name: item.productName,
+      qty: item.quantity,
+      price: Number(item.unitPrice),
+
+      department: item.department,
+      category: item.category,
+
+      zeroRated: item.zeroRated,
+      trackInventory: item.trackInventory,
+    })),
+
+    payments: (sale.payments || []).map((payment) => ({
+      id: payment.id,
+      method: payment.method,
+      status: payment.status,
+
+      amountApplied: Number(payment.amountApplied),
+      amountTendered: Number(payment.amountTendered),
+      changeGiven: Number(payment.changeGiven),
+
+      surchargeRate: Number(payment.surchargeRate || 0),
+      surchargeAmount: Number(payment.surchargeAmount || 0),
+      cashRounding: Number(payment.cashRounding || 0),
+    })),
+
+    subtotal: Number(sale.subtotal),
+    tax: Number(sale.tax),
+    deposits: Number(sale.deposits),
+
+    baseTotal: Number(sale.baseTotal),
+    saleTotal: Number(sale.baseTotal),
+
+    creditSurcharge: Number(sale.creditSurcharge || 0),
+    cashRounding: Number(sale.cashRounding || 0),
+
+    total: Number(sale.total),
+
+    totalAmountApplied: Number(sale.totalAmountApplied),
+    totalAmountTendered: Number(sale.totalAmountTendered),
+
+    changeGiven: Number(sale.changeGiven || 0),
+
+    transactionStatus: "Database",
+    source: "postgresql",
+  };
+};
 
 const getLocalDateKey = (dateValue) => {
   if (!dateValue) return "";
@@ -182,52 +254,105 @@ export default function TransactionHistory({
   const [searchText, setSearchText] = useState("");
   const [selectedTransaction, setSelectedTransaction] = useState(null);
 
+  // PostgreSQL sales are loaded separately from legacy local history.
+  const [databaseSales, setDatabaseSales] = useState([]);
+  const [databaseSalesLoading, setDatabaseSalesLoading] = useState(true);
+  const [databaseSalesError, setDatabaseSalesError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadDatabaseSales = async () => {
+      try {
+        setDatabaseSalesLoading(true);
+        setDatabaseSalesError("");
+
+        const sales = await getSales();
+
+        if (!cancelled) {
+          setDatabaseSales(sales);
+        }
+      } catch (error) {
+        console.error("Failed to load PostgreSQL sales:", error);
+
+        if (!cancelled) {
+          setDatabaseSalesError(
+            "Unable to load PostgreSQL sales. Local transaction history remains available.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setDatabaseSalesLoading(false);
+        }
+      }
+    };
+
+    loadDatabaseSales();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   /*
     Combine active-day transactions with transactions archived
     inside finalized Z Reports.
   */
   const allTransactions = useMemo(() => {
+    // Existing current-day transactions.
+    const currentTransactions = transactions.map((transaction) => ({
+      ...transaction,
+      transactionStatus: "Current Day",
+      source: "local",
+    }));
+
+    // Existing transactions archived in Z Reports.
     const archivedTransactions = zReports.flatMap((report) =>
       Array.isArray(report.transactions)
         ? report.transactions.map((transaction) => ({
             ...transaction,
             archivedZReportId: report.id,
             archivedBusinessDate: report.businessDate,
+            transactionStatus: "Archived",
+            source: "archive",
           }))
         : [],
     );
 
-    const combinedTransactions = [
-      ...transactions.map((transaction) => ({
-        ...transaction,
-        transactionStatus: "Current Day",
-      })),
-      ...archivedTransactions.map((transaction) => ({
-        ...transaction,
-        transactionStatus: "Archived",
-      })),
-    ];
+    // New PostgreSQL transactions.
+    const postgresTransactions = databaseSales.map(
+      mapDatabaseSaleToTransaction,
+    );
 
-    /*
-      Prevent the same transaction from appearing twice.
-    */
+    // Deduplicate by sale ID, never by receipt number.
     const transactionMap = new Map();
 
-    combinedTransactions.forEach((transaction, index) => {
-      const uniqueKey =
-        transaction.id ||
-        `${transaction.date}-${transaction.receiptNumber}-${index}`;
-
-      if (!transactionMap.has(uniqueKey)) {
-        transactionMap.set(uniqueKey, transaction);
+    // Preserve existing local receipts, including receipt #20.
+    for (const transaction of currentTransactions) {
+      if (transaction.id) {
+        transactionMap.set(transaction.id, transaction);
       }
-    });
+    }
 
-    return Array.from(transactionMap.values()).sort(
+    // Preserve archived receipts unless already present.
+    for (const transaction of archivedTransactions) {
+      if (transaction.id && !transactionMap.has(transaction.id)) {
+        transactionMap.set(transaction.id, transaction);
+      }
+    }
+
+    // Include database sales not already represented locally.
+    for (const transaction of postgresTransactions) {
+      if (transaction.id && !transactionMap.has(transaction.id)) {
+        transactionMap.set(transaction.id, transaction);
+      }
+    }
+
+    return [...transactionMap.values()].sort(
       (first, second) =>
         new Date(second.date).getTime() - new Date(first.date).getTime(),
     );
-  }, [transactions, zReports]);
+  }, [transactions, zReports, databaseSales]);
 
   const filteredTransactions = useMemo(() => {
     const normalizedSearch = searchText.trim().toLowerCase();
@@ -579,7 +704,9 @@ export default function TransactionHistory({
                             className={`rounded-full px-3 py-1 text-xs font-semibold ${
                               transaction.transactionStatus === "Archived"
                                 ? "bg-purple-950/40 text-purple-300"
-                                : "bg-emerald-950/40 text-emerald-300"
+                                : transaction.transactionStatus === "Database"
+                                  ? "bg-blue-950/40 text-blue-300"
+                                  : "bg-emerald-950/40 text-emerald-300"
                             }`}
                           >
                             {transaction.transactionStatus}

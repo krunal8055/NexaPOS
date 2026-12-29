@@ -8,6 +8,7 @@ import POSPage from "./pages/POSPage";
 import TransactionHistory from "./components/transactionHistory";
 import AdminPage from "./admin/AdminPage";
 import ZReportHistory from "./reports/ZReportHistory";
+
 import {
   getActiveRegister,
   getOrganizationSettings,
@@ -28,7 +29,12 @@ import {
 } from "lucide-react";
 
 import { getPOSProducts } from "./services/posProductService";
-import { getSaleStatus } from "./services/salesService";
+import {
+  getSaleStatus,
+  createSale,
+  buildSalePayload,
+  getSales,
+} from "./services/salesService";
 import { categories } from "./data/categories";
 import { lotteryActions } from "./data/lotteryActions";
 import { cashDenominations } from "./data/cashDenominations";
@@ -56,6 +62,14 @@ export default function App() {
   const [checkoutSaving, setCheckoutSaving] = useState(false);
 
   const [recoveryStatus, setRecoveryStatus] = useState(null);
+
+  useEffect(() => {
+    console.log("NEXAPOS ENVIRONMENT CHECK", {
+      devMode: import.meta.env.DEV,
+      productionMode: import.meta.env.PROD,
+      mode: import.meta.env.MODE,
+    });
+  }, []);
 
   const getPendingCheckout = () => {
     const savedSnapshot = localStorage.getItem("nexapos-pending-checkout");
@@ -1134,6 +1148,47 @@ export default function App() {
     const saved = localStorage.getItem("nexapos-transactions");
     return saved ? JSON.parse(saved) : [];
   });
+
+  // PostgreSQL sales used for read-only reporting.
+  const [databaseSales, setDatabaseSales] = useState([]);
+  const [databaseSalesError, setDatabaseSalesError] = useState("");
+  const [databaseSalesLoading, setDatabaseSalesLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadDatabaseSales = async () => {
+      setDatabaseSalesLoading(true);
+
+      try {
+        setDatabaseSalesError("");
+
+        const sales = await getSales();
+
+        if (!cancelled) {
+          setDatabaseSales(Array.isArray(sales) ? sales : []);
+        }
+      } catch (error) {
+        console.error("Failed to load database sales for reports:", error);
+
+        if (!cancelled) {
+          setDatabaseSalesError(
+            "Unable to load PostgreSQL sales for reporting.",
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setDatabaseSalesLoading(false);
+        }
+      }
+    };
+
+    loadDatabaseSales();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [zReports, setZReports] = useState(() => {
     const saved = localStorage.getItem("nexapos-z-reports");
     return saved ? JSON.parse(saved) : [];
@@ -1266,6 +1321,165 @@ export default function App() {
         : paymentLine,
     );
   };
+
+  // Read-only X Report dataset.
+  // Preserve local transactions and add PostgreSQL-only sales.
+  const xReportTransactions = useMemo(() => {
+    const transactionMap = new Map();
+
+    // Sale IDs already included in finalized Z Reports.
+    const archivedSaleIds = new Set(
+      zReports.flatMap((report) =>
+        (report.transactions || [])
+          .map((transaction) => transaction.id)
+          .filter(Boolean),
+      ),
+    );
+
+    // Include only local transactions from the active register session.
+    const openingDate = registerOpenedAt ? new Date(registerOpenedAt) : null;
+
+    const hasValidOpeningDate =
+      openingDate !== null && !Number.isNaN(openingDate.getTime());
+
+    for (const transaction of transactions) {
+      const transactionDate = new Date(transaction.date);
+
+      const belongsToActiveRegister =
+        transaction.storeId === activeStore.id &&
+        transaction.registerId === activeRegister.id;
+
+      const belongsToCurrentSession =
+        hasValidOpeningDate &&
+        !Number.isNaN(transactionDate.getTime()) &&
+        transactionDate >= openingDate;
+
+      if (
+        transaction.id &&
+        !archivedSaleIds.has(transaction.id) &&
+        belongsToActiveRegister &&
+        belongsToCurrentSession
+      ) {
+        transactionMap.set(transaction.id, transaction);
+      }
+    }
+
+    // Include PostgreSQL sales not already local or archived.
+    // Include PostgreSQL sales for the active register session only.
+    for (const sale of databaseSales) {
+      const saleDate = new Date(sale.completedAt || sale.createdAt);
+      const openingDate = registerOpenedAt ? new Date(registerOpenedAt) : null;
+
+      const belongsToActiveRegister =
+        sale.storeId === activeStore.id &&
+        sale.registerId === activeRegister.id;
+
+      const belongsToCurrentSession =
+        openingDate !== null &&
+        !Number.isNaN(openingDate.getTime()) &&
+        !Number.isNaN(saleDate.getTime()) &&
+        saleDate >= openingDate;
+
+      if (
+        !sale.id ||
+        transactionMap.has(sale.id) ||
+        archivedSaleIds.has(sale.id) ||
+        !belongsToActiveRegister ||
+        !belongsToCurrentSession
+      ) {
+        continue;
+      }
+
+      transactionMap.set(sale.id, {
+        id: sale.id,
+        receiptNumber: sale.receiptNumber,
+        date: sale.completedAt || sale.createdAt,
+
+        cashier: sale.cashier,
+        storeId: sale.storeId,
+        store: sale.storeName,
+        registerId: sale.registerId,
+        register: sale.registerName,
+
+        paymentMethod: sale.paymentMethod,
+
+        subtotal: Number(sale.subtotal),
+        tax: Number(sale.tax),
+        deposits: Number(sale.deposits),
+        total: Number(sale.total),
+        cashRounding: Number(sale.cashRounding || 0),
+
+        items: (sale.items || []).map((item) => ({
+          id: item.productId || item.id,
+          databaseId: item.productId,
+
+          name: item.productName,
+          qty: Number(item.quantity),
+          price: Number(item.unitPrice),
+
+          type: item.itemType,
+          department: item.department,
+          category: item.category,
+
+          zeroRated: item.zeroRated,
+          trackInventory: item.trackInventory,
+
+          lineSubtotal: Number(item.lineSubtotal || 0),
+          lineTax: Number(item.lineTax || 0),
+          lineDeposit: Number(item.lineDeposit || 0),
+          lineTotal: Number(item.lineTotal || 0),
+        })),
+
+        payments: (sale.payments || []).map((payment) => ({
+          id: payment.id,
+          method: payment.method,
+          status: payment.status,
+
+          amountApplied: Number(payment.amountApplied),
+          amountTendered: Number(payment.amountTendered),
+          changeGiven: Number(payment.changeGiven),
+
+          surchargeRate: Number(payment.surchargeRate || 0),
+          surchargeAmount: Number(payment.surchargeAmount || 0),
+          cashRounding: Number(payment.cashRounding || 0),
+        })),
+      });
+    }
+
+    return [...transactionMap.values()];
+  }, [
+    transactions,
+    databaseSales,
+    zReports,
+    registerOpenedAt,
+    activeStore.id,
+    activeRegister.id,
+  ]);
+
+  // X Report totals from deduplicated current-session transactions.
+  // Z Report calculations remain unchanged.
+  const xReportGrossSales = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) => sum + Number(transaction.subtotal || 0),
+      0,
+    ),
+  );
+
+  const xReportTax = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) => sum + Number(transaction.tax || 0),
+      0,
+    ),
+  );
+
+  const xReportTransactionCount = xReportTransactions.length;
+
+  const xReportDeposits = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) => sum + Number(transaction.deposits || 0),
+      0,
+    ),
+  );
 
   const grossSales = transactions.reduce(
     (sum, transaction) => sum + transaction.subtotal,
@@ -1453,6 +1667,158 @@ export default function App() {
       scratchPayouts,
   );
 
+  // X Report tender totals from deduplicated transactions.
+  // Existing Z Report calculations remain unchanged.
+  const getXReportTenderTotal = (method) =>
+    roundMoney(
+      xReportTransactions.reduce((sum, transaction) => {
+        const payments = getTransactionPaymentLines(transaction);
+
+        const methodTotal = payments
+          .filter((payment) => payment.method === method)
+          .reduce(
+            (paymentSum, payment) =>
+              paymentSum + Number(payment.amountApplied || 0),
+            0,
+          );
+
+        return sum + methodTotal;
+      }, 0),
+    );
+
+  const xReportCashSales = getXReportTenderTotal("Cash");
+  const xReportDebitSales = getXReportTenderTotal("Debit");
+  const xReportGiftCardSales = getXReportTenderTotal("Gift Card");
+  const xReportCreditAppliedSales = getXReportTenderTotal("Credit");
+
+  const xReportCreditSurcharges = roundMoney(
+    xReportTransactions.reduce((sum, transaction) => {
+      const payments = getTransactionPaymentLines(transaction);
+
+      return (
+        sum +
+        payments
+          .filter((payment) => payment.method === "Credit")
+          .reduce(
+            (paymentSum, payment) =>
+              paymentSum + Number(payment.surchargeAmount || 0),
+            0,
+          )
+      );
+    }, 0),
+  );
+
+  const xReportCreditSales = roundMoney(
+    xReportCreditAppliedSales + xReportCreditSurcharges,
+  );
+
+  const xReportMixedTenderCount = xReportTransactions.filter((transaction) => {
+    const methods = [
+      ...new Set(
+        getTransactionPaymentLines(transaction)
+          .map((payment) => payment.method)
+          .filter(Boolean),
+      ),
+    ];
+
+    return methods.length > 1;
+  }).length;
+
+  const xReportCashRounding = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) => sum + Number(transaction.cashRounding || 0),
+      0,
+    ),
+  );
+
+  const xReportPositiveCashRounding = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum + Math.max(0, Number(transaction.cashRounding || 0)),
+      0,
+    ),
+  );
+
+  const xReportNegativeCashRounding = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum + Math.min(0, Number(transaction.cashRounding || 0)),
+      0,
+    ),
+  );
+
+  // X Report lottery sales from deduplicated transactions.
+  const xReportLottoSales = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum +
+        (transaction.items || [])
+          .filter((item) => item.type === "lotto")
+          .reduce(
+            (itemSum, item) =>
+              itemSum + Number(item.price || 0) * Number(item.qty || 0),
+            0,
+          ),
+      0,
+    ),
+  );
+
+  // X Report scratch sales from deduplicated transactions.
+  const xReportScratchSales = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum +
+        (transaction.items || [])
+          .filter((item) => item.type === "scratch")
+          .reduce(
+            (itemSum, item) =>
+              itemSum + Number(item.price || 0) * Number(item.qty || 0),
+            0,
+          ),
+      0,
+    ),
+  );
+
+  // Calculate lottery and scratch payouts for the X Report.
+  const xReportLottoPayouts = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum +
+        (transaction.items || [])
+          .filter((item) => item.type === "lotto-pay")
+          .reduce(
+            (itemSum, item) =>
+              itemSum + Number(item.price || 0) * Number(item.qty || 0),
+            0,
+          ),
+      0,
+    ),
+  );
+
+  const xReportScratchPayouts = roundMoney(
+    xReportTransactions.reduce(
+      (sum, transaction) =>
+        sum +
+        (transaction.items || [])
+          .filter((item) => item.type === "scratch-pay")
+          .reduce(
+            (itemSum, item) =>
+              itemSum + Number(item.price || 0) * Number(item.qty || 0),
+            0,
+          ),
+      0,
+    ),
+  );
+
+  // Expected cash in the active register.
+  const xReportExpectedCash = roundMoney(
+    Number(openingAmount || 0) +
+      xReportCashSales +
+      xReportCashRounding +
+      xReportLottoPayouts +
+      xReportScratchPayouts,
+  );
+
   const saveTransaction = async (finalPaymentLines) => {
     if (checkoutInProgress.current || paymentComplete) {
       return;
@@ -1520,6 +1886,42 @@ export default function App() {
         "The pending checkout reference does not match the current sale. " +
           "Recovery is required before continuing.",
       );
+      return;
+    }
+
+    console.log("DATABASE SALES MODE", {
+      devMode: import.meta.env.DEV,
+      productionMode: import.meta.env.PROD,
+      cartEligible: cart.every(
+        (item) =>
+          !item.special &&
+          typeof item.databaseId === "string" &&
+          item.databaseId.trim() !== "",
+      ),
+    });
+
+    // PostgreSQL financial persistence is currently sandbox-only.
+    // Special-item transactions are not supported by the Sales API yet.
+    const useDatabaseSales =
+      import.meta.env.DEV &&
+      cart.every(
+        (item) =>
+          !item.special &&
+          typeof item.databaseId === "string" &&
+          item.databaseId.trim() !== "",
+      );
+
+    // Never silently skip PostgreSQL financial persistence
+    // for an ordinary catalog sale.
+    const isCatalogSale =
+      cart.length > 0 && cart.every((item) => !item.special);
+
+    if (isCatalogSale && !useDatabaseSales) {
+      setCheckoutError(
+        "PostgreSQL financial persistence is unavailable for this sale. " +
+          "Checkout has been stopped before inventory processing.",
+      );
+
       return;
     }
 
@@ -1602,6 +2004,50 @@ export default function App() {
       return;
     }
 
+    // Save the financial sale to PostgreSQL after inventory succeeds.
+    // Use the original checkout snapshot and sale ID.
+    let databaseSale = null;
+
+    if (useDatabaseSales) {
+      try {
+        const snapshot = pendingCheckout.current;
+
+        if (!snapshot || snapshot.saleId !== saleId) {
+          throw new Error("Checkout snapshot does not match the sale.");
+        }
+
+        const salePayload = buildSalePayload(snapshot);
+
+        const result = await createSale(salePayload);
+
+        if (
+          !result.success ||
+          result.sale?.id !== saleId ||
+          result.sale?.status !== "COMPLETED"
+        ) {
+          throw new Error("PostgreSQL did not confirm the financial sale.");
+        }
+
+        databaseSale = result.sale;
+      } catch (error) {
+        console.error("Financial sale persistence failed:", error);
+
+        setCheckoutError(
+          "Inventory may already be processed, but the financial sale " +
+            "was not confirmed. " +
+            (error.message || "Database verification is required.") +
+            " Do not retry payment or start another sale.",
+        );
+
+        // Preserve the original sale ID and checkout snapshot.
+        // Recovery must verify both database records before proceeding.
+        checkoutInProgress.current = false;
+        setCheckoutSaving(false);
+
+        return;
+      }
+    }
+
     const paymentMethods = [
       ...new Set(finalPaymentLines.map((paymentLine) => paymentLine.method)),
     ];
@@ -1641,7 +2087,7 @@ export default function App() {
 
     const transaction = {
       id: saleId,
-      receiptNumber: transactions.length + 1,
+      receiptNumber: databaseSale?.receiptNumber ?? transactions.length + 1,
       date: new Date().toISOString(),
 
       cashier: "Alex",
@@ -1963,6 +2409,15 @@ export default function App() {
   };
 
   const finalizeClosingDay = () => {
+    // Prevent finalization with incomplete PostgreSQL sales data.
+    if (databaseSalesLoading || databaseSalesError) {
+      alert(
+        databaseSalesLoading
+          ? "PostgreSQL sales are still loading. Please try again."
+          : "Unable to verify PostgreSQL sales. Z Report finalization is blocked.",
+      );
+      return;
+    }
     const finalZReport = {
       id: `Z-${Date.now()}`,
       generatedAt: new Date().toISOString(),
@@ -2040,6 +2495,9 @@ export default function App() {
     localStorage.setItem("nexapos-register-open", "false");
     localStorage.removeItem("nexapos-register-opened-at");
     localStorage.removeItem("nexapos-opening-amount");
+
+    // Clear the active register session timestamp in React state.
+    setRegisterOpenedAt(null);
 
     /*
     Remove the editable closing draft.
@@ -2356,7 +2814,7 @@ export default function App() {
               <div className="text-sm text-emerald-400">EXPECTED DRAWER</div>
 
               <div className="mt-2 text-3xl font-bold text-emerald-300">
-                ${expectedCash.toFixed(2)}
+                ${(isZ ? expectedCash : xReportExpectedCash).toFixed(2)}
               </div>
             </div>
 
@@ -2467,11 +2925,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={finalizeClosingDay}
-                disabled={countedClosingCash <= 0}
+                disabled={
+                  countedClosingCash <= 0 ||
+                  databaseSalesLoading ||
+                  Boolean(databaseSalesError)
+                }
                 className="mt-5 w-full rounded-xl bg-purple-700 py-5 text-xl font-bold hover:bg-purple-600 disabled:cursor-not-allowed disabled:opacity-35"
               >
                 Finalize Count, Generate Z Report & Close Day
               </button>
+              {(databaseSalesLoading || databaseSalesError) && (
+                <p
+                  role="alert"
+                  className="mt-3 text-sm font-semibold text-amber-300"
+                >
+                  {databaseSalesLoading
+                    ? "Loading PostgreSQL sales. Z Report finalization is temporarily disabled."
+                    : databaseSalesError}
+                </p>
+              )}
             </div>
           </div>
 
@@ -2824,7 +3296,7 @@ export default function App() {
               </div>
 
               <div className="mt-2 text-3xl font-bold tabular-nums text-white">
-                ${grossSales.toFixed(2)}
+                ${(isZ ? grossSales : xReportGrossSales).toFixed(2)}
               </div>
             </div>
 
@@ -2834,7 +3306,7 @@ export default function App() {
               </div>
 
               <div className="mt-2 text-3xl font-bold tabular-nums text-white">
-                ${totalTax.toFixed(2)}
+                ${(isZ ? totalTax : xReportTax).toFixed(2)}
               </div>
             </div>
 
@@ -2844,7 +3316,7 @@ export default function App() {
               </div>
 
               <div className="mt-2 text-3xl font-bold tabular-nums text-white">
-                {transactionCount}
+                {isZ ? transactionCount : xReportTransactionCount}
               </div>
             </div>
 
@@ -2854,7 +3326,7 @@ export default function App() {
               </div>
 
               <div className="mt-2 text-3xl font-bold tabular-nums text-emerald-300">
-                ${expectedCash.toFixed(2)}
+                ${(isZ ? expectedCash : xReportExpectedCash).toFixed(2)}
               </div>
             </div>
           </div>
@@ -2868,14 +3340,21 @@ export default function App() {
             <div className="report-row">
               <span>Positive Cash Rounding</span>
               <b className="text-emerald-300">
-                +${positiveCashRounding.toFixed(2)}
+                +$
+                {(isZ
+                  ? positiveCashRounding
+                  : xReportPositiveCashRounding
+                ).toFixed(2)}
               </b>
             </div>
 
             <div className="report-row">
               <span>Negative Cash Rounding</span>
               <b className="text-red-300">
-                -${Math.abs(negativeCashRounding).toFixed(2)}
+                -$
+                {Math.abs(
+                  isZ ? negativeCashRounding : xReportNegativeCashRounding,
+                ).toFixed(2)}
               </b>
             </div>
 
@@ -2883,10 +3362,13 @@ export default function App() {
               <span>Net Cash Rounding</span>
               <b
                 className={
-                  netCashRounding >= 0 ? "text-emerald-300" : "text-red-300"
+                  (isZ ? netCashRounding : xReportCashRounding) >= 0
+                    ? "text-emerald-300"
+                    : "text-red-300"
                 }
               >
-                {netCashRounding > 0 ? "+" : ""}${netCashRounding.toFixed(2)}
+                {(isZ ? netCashRounding : xReportCashRounding) > 0 ? "+" : ""}$
+                {(isZ ? netCashRounding : xReportCashRounding).toFixed(2)}
               </b>
             </div>
           </div>
@@ -2898,7 +3380,7 @@ export default function App() {
               <span className="text-slate-300">Cash Sales</span>
 
               <b className="min-w-[120px] text-right tabular-nums">
-                ${cashSales.toFixed(2)}
+                ${(isZ ? cashSales : xReportCashSales).toFixed(2)}
               </b>
             </div>
 
@@ -2907,7 +3389,7 @@ export default function App() {
               <span className="text-slate-300">Debit Sales</span>
 
               <b className="min-w-[120px] text-right tabular-nums">
-                ${debitSales.toFixed(2)}
+                ${(isZ ? debitSales : xReportDebitSales).toFixed(2)}
               </b>
             </div>
 
@@ -2916,7 +3398,10 @@ export default function App() {
               <span className="text-slate-300">Credit Applied to Sales</span>
 
               <b className="min-w-[120px] text-right tabular-nums">
-                ${creditAppliedSales.toFixed(2)}
+                $
+                {(isZ ? creditAppliedSales : xReportCreditAppliedSales).toFixed(
+                  2,
+                )}
               </b>
             </div>
 
@@ -2933,7 +3418,11 @@ export default function App() {
               </div>
 
               <b className="min-w-[120px] text-right text-amber-300 tabular-nums">
-                ${totalCreditSurcharges.toFixed(2)}
+                $
+                {(isZ
+                  ? totalCreditSurcharges
+                  : xReportCreditSurcharges
+                ).toFixed(2)}
               </b>
             </div>
 
@@ -2950,7 +3439,7 @@ export default function App() {
               </div>
 
               <b className="min-w-[120px] text-right text-blue-300 tabular-nums">
-                ${creditSales.toFixed(2)}
+                ${(isZ ? creditSales : xReportCreditSales).toFixed(2)}
               </b>
             </div>
 
@@ -2959,7 +3448,7 @@ export default function App() {
               <span className="text-slate-300">Gift Card Sales</span>
 
               <b className="min-w-[120px] text-right tabular-nums">
-                ${giftCardSales.toFixed(2)}
+                ${(isZ ? giftCardSales : xReportGiftCardSales).toFixed(2)}
               </b>
             </div>
 
@@ -2974,7 +3463,7 @@ export default function App() {
               </div>
 
               <b className="min-w-[120px] text-right text-cyan-300 tabular-nums">
-                {mixedTenderTransactionCount}
+                {isZ ? mixedTenderTransactionCount : xReportMixedTenderCount}
               </b>
             </div>
           </div>
@@ -2988,35 +3477,41 @@ export default function App() {
               <div className="grid grid-cols-[1fr_auto] items-center gap-x-8 border-b border-slate-800 py-3">
                 <span className="text-slate-300">Lotto Sales</span>
                 <b className="min-w-[120px] text-right tabular-nums">
-                  ${lottoSales.toFixed(2)}
+                  ${(isZ ? lottoSales : xReportLottoSales).toFixed(2)}
                 </b>
               </div>
 
               <div className="grid grid-cols-[1fr_auto] items-center gap-x-8 border-b border-slate-800 py-3">
                 <span className="text-slate-300">Lotto Payouts</span>
                 <b className="min-w-[120px] text-right tabular-nums text-purple-300">
-                  -${Math.abs(lottoPayouts).toFixed(2)}
+                  -$
+                  {Math.abs(isZ ? lottoPayouts : xReportLottoPayouts).toFixed(
+                    2,
+                  )}
                 </b>
               </div>
 
               <div className="grid grid-cols-[1fr_auto] items-center gap-x-8 border-b border-slate-800 py-3">
                 <span className="text-slate-300">Scratch Sales</span>
                 <b className="min-w-[120px] text-right tabular-nums">
-                  ${scratchSales.toFixed(2)}
+                  ${(isZ ? scratchSales : xReportScratchSales).toFixed(2)}
                 </b>
               </div>
 
               <div className="grid grid-cols-[1fr_auto] items-center gap-x-8 border-b border-slate-800 py-3">
                 <span className="text-slate-300">Scratch Payouts</span>
                 <b className="min-w-[120px] text-right tabular-nums text-purple-300">
-                  -${Math.abs(scratchPayouts).toFixed(2)}
+                  -$
+                  {Math.abs(
+                    isZ ? scratchPayouts : xReportScratchPayouts,
+                  ).toFixed(2)}
                 </b>
               </div>
 
               <div className="grid grid-cols-[1fr_auto] items-center gap-x-8 py-3">
                 <span className="text-slate-300">Bottle Deposits</span>
                 <b className="min-w-[120px] text-right tabular-nums text-teal-300">
-                  ${totalDeposits.toFixed(2)}
+                  ${(isZ ? totalDeposits : xReportDeposits).toFixed(2)}
                 </b>
               </div>
             </div>

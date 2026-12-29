@@ -9,6 +9,9 @@ import { createHash, randomUUID } from "node:crypto";
 const app = express();
 const PORT = 3001;
 
+// Format JSON API responses for easier sandbox debugging.
+app.set("json spaces", 2);
+
 // Database connection
 if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL is missing from server/.env");
@@ -2027,25 +2030,59 @@ app.get("/api/sales/:saleId", async (req, res) => {
   }
 });
 
-// GET SALES FROM POSTGRESQL
+// GET COMPLETED SALES FROM POSTGRESQL
+// Read-only paginated retrieval.
 app.get("/api/sales", async (req, res) => {
   try {
-    const sales = await prisma.sale.findMany({
-      include: {
-        items: true,
-        payments: true,
-      },
+    const page = Number(req.query.page || 1);
+    const pageSize = Number(req.query.pageSize || 100);
 
-      orderBy: {
-        createdAt: "desc",
-      },
+    if (
+      !Number.isInteger(page) ||
+      page < 1 ||
+      !Number.isInteger(pageSize) ||
+      pageSize < 1 ||
+      pageSize > 100
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid pagination parameters.",
+      });
+    }
 
-      take: 100,
-    });
+    const where = {
+      status: "COMPLETED",
+    };
+
+    const [total, sales] = await Promise.all([
+      prisma.sale.count({ where }),
+
+      prisma.sale.findMany({
+        where,
+
+        include: {
+          items: true,
+          payments: true,
+        },
+
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+    ]);
 
     return res.json({
       success: true,
       sales,
+
+      pagination: {
+        page,
+        pageSize,
+        total,
+        totalPages: Math.ceil(total / pageSize),
+        hasMore: page * pageSize < total,
+      },
     });
   } catch (error) {
     console.error("Failed to retrieve sales:", error);

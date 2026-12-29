@@ -1,20 +1,47 @@
 const API_BASE_URL = "http://localhost:3001";
 
 // Retrieve completed sales from PostgreSQL.
+// Retrieve all completed PostgreSQL sales using pagination.
+// Read-only: does not modify sales, payments, or inventory.
 export async function getSales() {
-  const response = await fetch(`${API_BASE_URL}/api/sales`);
+  const pageSize = 100;
+  let page = 1;
+  let totalPages = 1;
 
-  if (!response.ok) {
-    throw new Error("Unable to retrieve sales.");
-  }
+  const salesById = new Map();
 
-  const result = await response.json();
+  do {
+    const response = await fetch(
+      `${API_BASE_URL}/api/sales?page=${page}&pageSize=${pageSize}`,
+    );
 
-  if (!result.success || !Array.isArray(result.sales)) {
-    throw new Error("Invalid sales response.");
-  }
+    if (!response.ok) {
+      throw new Error(`Unable to retrieve sales page ${page}.`);
+    }
 
-  return result.sales;
+    const result = await response.json();
+
+    if (
+      !result.success ||
+      !Array.isArray(result.sales) ||
+      !result.pagination ||
+      !Number.isInteger(result.pagination.totalPages)
+    ) {
+      throw new Error(`Invalid sales response on page ${page}.`);
+    }
+
+    totalPages = result.pagination.totalPages;
+
+    for (const sale of result.sales) {
+      if (sale.id) {
+        salesById.set(sale.id, sale);
+      }
+    }
+
+    page += 1;
+  } while (page <= totalPages);
+
+  return [...salesById.values()];
 }
 
 // Save a sandbox sale using the existing backend API.
