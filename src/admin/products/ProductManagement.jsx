@@ -2,6 +2,7 @@ import ProductForm from "./ProductForm";
 import DepartmentManagement from "./DepartmentManagement";
 import CategoryManagement from "./CategoryManagement";
 import VendorManagement from "./VendorManagement";
+import InventoryManagement from "./InventoryManagement";
 
 import { Package, Plus, Search } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -67,6 +68,7 @@ export default function ProductManagement() {
           { id: "departments", label: "Departments" },
           { id: "categories", label: "Categories" },
           { id: "vendors", label: "Vendors" },
+          { id: "inventory", label: "Inventory" },
         ].map((tab) => (
           <button
             key={tab.id}
@@ -297,6 +299,9 @@ export default function ProductManagement() {
 
       {/* VENDORS TAB */}
       {activeTab === "vendors" && <VendorManagement />}
+
+      {/* INVENTORY TAB */}
+      {activeTab === "inventory" && <InventoryManagement />}
     </div>
   );
 }

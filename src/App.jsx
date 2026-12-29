@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
 import Shell from "./components/Shell";
 import Header from "./components/Header";
 import LoginPage from "./pages/LoginPage";
@@ -33,6 +34,929 @@ import { cashDenominations } from "./data/cashDenominations";
 import { posSettings } from "./config/posSettings";
 
 export default function App() {
+  // Stable sale ID for inventory processing and safe retries.
+  const pendingSaleId = useRef(
+    localStorage.getItem("nexapos-pending-sale-id") || null,
+  );
+
+  const pendingCheckout = useRef(
+    JSON.parse(localStorage.getItem("nexapos-pending-checkout") || "null"),
+  );
+
+  // Prevent simultaneous checkout requests.
+  const checkoutInProgress = useRef(false);
+
+  const [checkoutError, setCheckoutError] = useState(() =>
+    localStorage.getItem("nexapos-pending-sale-id")
+      ? "An unfinished inventory transaction was detected. " +
+        "Do not start another sale until this transaction is reconciled."
+      : "",
+  );
+  const [checkoutSaving, setCheckoutSaving] = useState(false);
+
+  const [recoveryStatus, setRecoveryStatus] = useState(null);
+
+  const getPendingCheckout = () => {
+    const savedSnapshot = localStorage.getItem("nexapos-pending-checkout");
+
+    if (!savedSnapshot) {
+      return null;
+    }
+
+    let snapshot;
+
+    try {
+      snapshot = JSON.parse(savedSnapshot);
+    } catch {
+      return null;
+    }
+
+    pendingCheckout.current = snapshot;
+
+    if (!snapshot || typeof snapshot !== "object") {
+      return null;
+    }
+
+    // Accept existing snapshots and the new version 1 format.
+    if (snapshot.version !== undefined && snapshot.version !== 1) {
+      return null;
+    }
+
+    // Validate the saved payment summary when present.
+    if (
+      snapshot.paymentApplied !== undefined &&
+      (!Number.isFinite(Number(snapshot.paymentApplied)) ||
+        Number(snapshot.paymentApplied) < 0)
+    ) {
+      return null;
+    }
+
+    if (
+      snapshot.paymentMethod !== undefined &&
+      (typeof snapshot.paymentMethod !== "string" ||
+        snapshot.paymentMethod.trim() === "")
+    ) {
+      return null;
+    }
+
+    if (
+      typeof snapshot.saleId !== "string" ||
+      !snapshot.saleId.startsWith("SALE-") ||
+      snapshot.saleId !== pendingSaleId.current
+    ) {
+      return null;
+    }
+
+    if (
+      !Array.isArray(snapshot.cart) ||
+      snapshot.cart.length === 0 ||
+      !Array.isArray(snapshot.items) ||
+      !Array.isArray(snapshot.payments) ||
+      snapshot.payments.length === 0
+    ) {
+      return null;
+    }
+
+    const validItems = snapshot.items.every(
+      (item) =>
+        typeof item.id === "string" &&
+        item.id.trim() !== "" &&
+        Number.isInteger(item.qty) &&
+        item.qty > 0,
+    );
+
+    // Reconstruct the expected inventory items from the saved cart.
+    const expectedInventoryItems = snapshot.cart
+      .filter((item) => !item.special)
+      .map((item) => ({
+        id: String(item.databaseId || item.id),
+        qty: Number(item.qty),
+      }));
+
+    // Normalize item quantities by product ID.
+    const normalizeInventoryItems = (items) => {
+      const quantities = new Map();
+
+      for (const item of items) {
+        const id = String(item.id);
+        const qty = Number(item.qty);
+
+        if (!id || !Number.isInteger(qty) || qty <= 0) {
+          return null;
+        }
+
+        quantities.set(id, (quantities.get(id) || 0) + qty);
+      }
+
+      return [...quantities.entries()]
+        .sort(([idA], [idB]) => idA.localeCompare(idB))
+        .map(([id, qty]) => ({ id, qty }));
+    };
+
+    const expectedItems = normalizeInventoryItems(expectedInventoryItems);
+    const savedItems = normalizeInventoryItems(snapshot.items);
+
+    const inventoryMatches =
+      expectedItems !== null &&
+      savedItems !== null &&
+      JSON.stringify(expectedItems) === JSON.stringify(savedItems);
+
+    if (!inventoryMatches) {
+      return null;
+    }
+
+    const validPayments = snapshot.payments.every(
+      (payment) =>
+        typeof payment.method === "string" &&
+        Number.isFinite(Number(payment.amountApplied)) &&
+        Number(payment.amountApplied) >= 0,
+    );
+
+    const validTotals =
+      Number.isFinite(Number(snapshot.subtotal)) &&
+      Number.isFinite(Number(snapshot.tax)) &&
+      Number.isFinite(Number(snapshot.deposits)) &&
+      Number.isFinite(Number(snapshot.total));
+
+    if (!validItems || !validPayments || !validTotals) {
+      return null;
+    }
+
+    const totalPaid = snapshot.payments.reduce(
+      (sum, payment) => sum + Number(payment.amountApplied || 0),
+      0,
+    );
+
+    // Confirm the saved payment summary matches the payment lines.
+    if (
+      snapshot.paymentApplied !== undefined &&
+      roundMoney(snapshot.paymentApplied) !== roundMoney(totalPaid)
+    ) {
+      return null;
+    }
+
+    // Confirm the saved payment method matches the payment lines.
+    if (snapshot.paymentMethod !== undefined) {
+      const methods = [
+        ...new Set(snapshot.payments.map((payment) => payment.method)),
+      ];
+
+      const expectedMethod = methods.length === 1 ? methods[0] : "Mixed Tender";
+
+      if (snapshot.paymentMethod !== expectedMethod) {
+        return null;
+      }
+    }
+
+    if (roundMoney(totalPaid) < roundMoney(snapshot.total)) {
+      return null;
+    }
+
+    return snapshot;
+  };
+
+  // Check whether a sale already exists in current or archived history.
+  const isSaleRecordedLocally = (saleId) => {
+    if (!saleId || typeof saleId !== "string") {
+      return false;
+    }
+
+    try {
+      const currentTransactions = JSON.parse(
+        localStorage.getItem("nexapos-transactions") || "[]",
+      );
+
+      const archivedReports = JSON.parse(
+        localStorage.getItem("nexapos-z-reports") || "[]",
+      );
+
+      if (
+        !Array.isArray(currentTransactions) ||
+        !Array.isArray(archivedReports)
+      ) {
+        throw new Error("Invalid transaction history format.");
+      }
+
+      const existsInCurrent = currentTransactions.some(
+        (transaction) => transaction.id === saleId,
+      );
+
+      const existsInArchive = archivedReports.some((report) =>
+        (report.transactions || []).some(
+          (transaction) => transaction.id === saleId,
+        ),
+      );
+
+      return existsInCurrent || existsInArchive;
+    } catch (error) {
+      console.error("Unable to verify local transaction history:", error);
+
+      // Fail closed: do not allow recovery if history cannot be verified.
+      return true;
+    }
+  };
+
+  // Compare the current checkout with the saved pending checkout.
+  const doesCheckoutMatchSnapshot = (
+    snapshot,
+    currentCart,
+    currentPayments,
+  ) => {
+    if (!snapshot) return false;
+
+    if (
+      !Array.isArray(currentCart) ||
+      !Array.isArray(currentPayments) ||
+      !Array.isArray(snapshot.cart) ||
+      !Array.isArray(snapshot.payments)
+    ) {
+      return false;
+    }
+
+    const normalizeItems = (items) =>
+      items
+        .map((item) => ({
+          id: String(item.databaseId || item.id),
+          qty: Number(item.qty),
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+    const normalizePayments = (payments) =>
+      payments
+        .map((payment) => ({
+          id: payment.id,
+          method: payment.method,
+          amountApplied: roundMoney(payment.amountApplied),
+          amountTendered: roundMoney(payment.amountTendered),
+        }))
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+    return (
+      JSON.stringify(normalizeItems(snapshot.cart)) ===
+        JSON.stringify(normalizeItems(currentCart)) &&
+      JSON.stringify(normalizePayments(snapshot.payments)) ===
+        JSON.stringify(normalizePayments(currentPayments))
+    );
+  };
+
+  // Determine whether a pending checkout is eligible for recovery.
+  const getRecoveryEligibility = () => {
+    const snapshot = getPendingCheckout();
+
+    if (!snapshot) {
+      return {
+        eligible: false,
+        reason: "Pending checkout snapshot is missing or invalid.",
+      };
+    }
+
+    if (isSaleRecordedLocally(snapshot.saleId)) {
+      return {
+        eligible: false,
+        reason: "This sale already exists in transaction history.",
+      };
+    }
+
+    if (
+      !Array.isArray(snapshot.items) ||
+      snapshot.items.length === 0 ||
+      !Array.isArray(snapshot.payments) ||
+      snapshot.payments.length === 0
+    ) {
+      return {
+        eligible: false,
+        reason: "Inventory or payment information is incomplete.",
+      };
+    }
+
+    const totalPaid = roundMoney(
+      snapshot.payments.reduce(
+        (sum, payment) => sum + Number(payment.amountApplied || 0),
+        0,
+      ),
+    );
+
+    if (totalPaid < roundMoney(snapshot.total)) {
+      return {
+        eligible: false,
+        reason: "The saved payment does not cover the sale total.",
+      };
+    }
+
+    return {
+      eligible: true,
+      reason: "Snapshot is structurally valid for recovery assessment.",
+      snapshot,
+    };
+  };
+
+  // Assess a pending sale without modifying inventory or payments.
+  const assessPendingCheckout = async () => {
+    if (checkoutInProgress.current) return;
+
+    const eligibility = getRecoveryEligibility();
+
+    if (!eligibility.eligible) {
+      setRecoveryStatus(null);
+
+      setCheckoutError(
+        eligibility.reason + " Do not retry the payment or start another sale.",
+      );
+
+      return;
+    }
+
+    const snapshot = eligibility.snapshot;
+
+    try {
+      checkoutInProgress.current = true;
+      setCheckoutSaving(true);
+      setCheckoutError("");
+      setRecoveryStatus(null);
+
+      if (isSaleRecordedLocally(snapshot.saleId)) {
+        setRecoveryStatus({
+          saleId: snapshot.saleId,
+          status: "LOCAL_RECORD_EXISTS",
+          canRetry: false,
+        });
+
+        setCheckoutError(
+          "This sale already exists in transaction history. " +
+            "Do not create another transaction. Reconciliation is required.",
+        );
+        return;
+      }
+
+      const response = await fetch(
+        `http://localhost:3001/api/inventory/sale-status/${encodeURIComponent(
+          snapshot.saleId,
+        )}`,
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to verify the pending inventory sale.");
+      }
+
+      const result = await response.json();
+
+      if (result.saleId !== snapshot.saleId) {
+        throw new Error("Sale ID mismatch during recovery assessment.");
+      }
+
+      if (result.status === "COMPLETED" && result.processed === true) {
+        // Inventory is already processed.
+        // Never submit another inventory deduction from this recovery state.
+        if (isSaleRecordedLocally(snapshot.saleId)) {
+          setRecoveryStatus({
+            saleId: snapshot.saleId,
+            status: "LOCAL_RECORD_EXISTS",
+            canRetry: false,
+          });
+
+          setCheckoutError(
+            "This sale is already recorded locally. " +
+              "Do not create another transaction.",
+          );
+
+          return;
+        }
+
+        setRecoveryStatus({
+          saleId: snapshot.saleId,
+          status: "INVENTORY_COMPLETED",
+          inventoryProcessed: true,
+          requiresReconciliation: true,
+          canRetry: false,
+        });
+
+        setCheckoutError(
+          "Inventory processing is already completed. " +
+            "Do not deduct inventory again. Verify payment and transaction " +
+            "history before completing reconciliation.",
+        );
+        return;
+      }
+
+      if (result.status === "NOT_FOUND" && result.processed === false) {
+        setRecoveryStatus({
+          saleId: snapshot.saleId,
+          status: "INVENTORY_NOT_FOUND",
+          canRetry: false,
+        });
+
+        setCheckoutError(
+          "Inventory processing has not been recorded for this sale. " +
+            "The original checkout is preserved. Verify payment before retrying.",
+        );
+        return;
+      }
+
+      setRecoveryStatus({
+        saleId: snapshot.saleId,
+        status: "UNKNOWN",
+        canRetry: false,
+      });
+
+      setCheckoutError(
+        "Unexpected inventory status. Manual reconciliation is required.",
+      );
+    } catch (error) {
+      console.error("Pending checkout assessment failed:", error);
+
+      setCheckoutError(
+        "Unable to assess the pending sale. " +
+          "Keep the checkout locked until connectivity is restored.",
+      );
+    } finally {
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+    }
+  };
+
+  // Build a local transaction from a validated sandbox checkout snapshot.
+  const buildRecoveredCashTransaction = (snapshot, currentTransactions) => {
+    if (
+      !snapshot ||
+      !Array.isArray(snapshot.payments) ||
+      snapshot.payments.length !== 1 ||
+      snapshot.payments[0].method !== "Cash"
+    ) {
+      throw new Error("Only sandbox cash recovery is supported.");
+    }
+
+    const payment = snapshot.payments[0];
+
+    const cashRounding = roundMoney(payment.cashRounding || 0);
+
+    return {
+      id: snapshot.saleId,
+      receiptNumber: currentTransactions.length + 1,
+      date: new Date().toISOString(),
+
+      cashier: snapshot.cashier,
+      storeId: snapshot.storeId,
+      store: snapshot.store,
+      registerId: snapshot.registerId,
+      register: snapshot.register,
+
+      paymentMethod: "Cash",
+      paymentMethods: ["Cash"],
+
+      payments: snapshot.payments.map((line) => ({ ...line })),
+      items: snapshot.cart.map((item) => ({ ...item })),
+
+      subtotal: snapshot.subtotal,
+      tax: snapshot.tax,
+      deposits: snapshot.deposits,
+
+      baseTotal: snapshot.total,
+      saleTotal: snapshot.total,
+      creditSurcharge: 0,
+
+      total: roundMoney(snapshot.total + cashRounding),
+
+      totalAmountApplied: roundMoney(payment.amountApplied),
+      totalAmountTendered: roundMoney(payment.amountTendered),
+
+      cashReceived: roundMoney(payment.amountTendered),
+      changeGiven: roundMoney(payment.changeGiven || 0),
+      cashRounding,
+    };
+  };
+
+  // Compare completed PostgreSQL inventory movements with the saved checkout.
+  // This is read-only and does not modify inventory or transactions.
+  const verifyCompletedInventorySale = async (snapshot) => {
+    if (!snapshot?.saleId || !Array.isArray(snapshot.items)) {
+      throw new Error("Invalid pending checkout snapshot.");
+    }
+
+    const response = await fetch(
+      `http://localhost:3001/api/inventory/sale-status/${encodeURIComponent(
+        snapshot.saleId,
+      )}`,
+    );
+
+    if (!response.ok) {
+      throw new Error("Unable to verify completed inventory sale.");
+    }
+
+    const result = await response.json();
+
+    if (
+      result.saleId !== snapshot.saleId ||
+      result.status !== "COMPLETED" ||
+      result.processed !== true
+    ) {
+      throw new Error("Inventory is not confirmed as completed for this sale.");
+    }
+
+    const normalizeItems = (items) => {
+      const quantities = new Map();
+
+      for (const item of items) {
+        const id = String(item.productId || item.id || "");
+        const qty = Math.abs(Number(item.qty ?? item.quantity));
+
+        if (!id || !Number.isInteger(qty) || qty <= 0) {
+          throw new Error("Invalid inventory movement details.");
+        }
+
+        quantities.set(id, (quantities.get(id) || 0) + qty);
+      }
+
+      return [...quantities.entries()]
+        .sort(([idA], [idB]) => idA.localeCompare(idB))
+        .map(([id, qty]) => ({ id, qty }));
+    };
+
+    const expectedItems = normalizeItems(snapshot.items);
+    const processedItems = normalizeItems(result.movements || []);
+
+    if (JSON.stringify(expectedItems) !== JSON.stringify(processedItems)) {
+      throw new Error(
+        "Completed inventory movements do not match the saved checkout.",
+      );
+    }
+
+    return result;
+  };
+
+  // Reconcile an already-processed inventory sale.
+  // SANDBOX CASH ONLY. Never use for live payments.
+  const reconcileCompletedSandboxCashSale = async () => {
+    if (import.meta.env.PROD) {
+      setCheckoutError(
+        "Sandbox reconciliation is disabled in production mode.",
+      );
+      return;
+    }
+    if (checkoutInProgress.current || checkoutSaving) return;
+
+    const eligibility = getRecoveryEligibility();
+
+    if (!eligibility.eligible) {
+      setCheckoutError(eligibility.reason);
+      return;
+    }
+
+    const snapshot = eligibility.snapshot;
+
+    if (
+      snapshot.payments.length !== 1 ||
+      snapshot.payments[0].method !== "Cash" ||
+      !snapshot.cashier ||
+      !snapshot.storeId ||
+      !snapshot.registerId ||
+      recoveryStatus?.saleId !== snapshot.saleId ||
+      recoveryStatus?.status !== "INVENTORY_COMPLETED"
+    ) {
+      setCheckoutError(
+        "This sale is not eligible for sandbox cash reconciliation.",
+      );
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "SANDBOX INVENTORY RECONCILIATION\n\n" +
+        `Sale: ${snapshot.saleId}\n` +
+        `Amount: $${roundMoney(snapshot.total).toFixed(2)}\n\n` +
+        "Confirm this is a sandbox transaction with no real customer payment.\n\n" +
+        "This action will restore the local transaction only. " +
+        "Inventory will NOT be deducted again.",
+    );
+
+    if (!confirmed) return;
+
+    checkoutInProgress.current = true;
+    setCheckoutSaving(true);
+    setRecoveryStatus(null);
+
+    try {
+      if (isSaleRecordedLocally(snapshot.saleId)) {
+        throw new Error("This sale already exists in transaction history.");
+      }
+
+      // Verify PostgreSQL has already processed the original sale.
+      // This function also checks the inventory movements.
+      await verifyCompletedInventorySale(snapshot);
+
+      // Read the latest transaction history.
+      const currentTransactions = JSON.parse(
+        localStorage.getItem("nexapos-transactions") || "[]",
+      );
+
+      if (!Array.isArray(currentTransactions)) {
+        throw new Error("Invalid transaction history.");
+      }
+
+      // Check again before recording.
+      if (isSaleRecordedLocally(snapshot.saleId)) {
+        throw new Error(
+          "A matching transaction already exists. Reconciliation stopped.",
+        );
+      }
+
+      const transaction = buildRecoveredCashTransaction(
+        snapshot,
+        currentTransactions,
+      );
+
+      const updatedTransactions = [...currentTransactions, transaction];
+
+      // Persist the recovered transaction first.
+      localStorage.setItem(
+        "nexapos-transactions",
+        JSON.stringify(updatedTransactions),
+      );
+
+      setTransactions(updatedTransactions);
+
+      // Only clear recovery data after successful persistence.
+      localStorage.removeItem("nexapos-pending-sale-id");
+      localStorage.removeItem("nexapos-pending-checkout");
+
+      pendingSaleId.current = null;
+      pendingCheckout.current = null;
+
+      setCart(snapshot.cart.map((item) => ({ ...item })));
+      setPaymentLines(snapshot.payments.map((line) => ({ ...line })));
+
+      setSelectedPaymentMethod("Cash");
+      setCashReceived(roundMoney(snapshot.payments[0].amountTendered));
+
+      setCashOpen(false);
+      setCreditOpen(false);
+      setPaymentOpen(false);
+
+      setCheckoutError("");
+      setPaymentComplete(true);
+
+      console.log("Completed inventory sale reconciled:", snapshot.saleId);
+    } catch (error) {
+      console.error("Completed sale reconciliation failed:", error);
+
+      setCheckoutError(
+        error.message || "Reconciliation failed. Keep the pending checkout.",
+      );
+    } finally {
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+    }
+  };
+
+  // Recover a verified sandbox cash sale using its original snapshot.
+  // Never use this function for live customer payments.
+  const recoverSandboxCashCheckout = async () => {
+    if (import.meta.env.PROD) {
+      setCheckoutError("Sandbox recovery is disabled in production mode.");
+      return;
+    }
+    if (checkoutInProgress.current || checkoutSaving) return;
+
+    const eligibility = getRecoveryEligibility();
+
+    if (!eligibility.eligible) {
+      setCheckoutError(eligibility.reason);
+      return;
+    }
+
+    const snapshot = eligibility.snapshot;
+
+    // Sandbox cash only. Other payment methods require separate verification.
+    if (
+      snapshot.payments.length !== 1 ||
+      snapshot.payments[0].method !== "Cash" ||
+      !snapshot.cashier ||
+      !snapshot.storeId ||
+      !snapshot.registerId
+    ) {
+      setCheckoutError(
+        "Automatic recovery is restricted to new-format sandbox cash sales. " +
+          "Other transactions require manual reconciliation.",
+      );
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "SANDBOX CASH RECOVERY\n\n" +
+        `Sale: ${snapshot.saleId}\n` +
+        `Amount: $${roundMoney(snapshot.total).toFixed(2)}\n\n` +
+        "Confirm this is a test transaction with no real customer payment. " +
+        "Recovery may deduct inventory and record the sale.",
+    );
+
+    if (!confirmed) return;
+
+    checkoutInProgress.current = true;
+    setCheckoutSaving(true);
+    setRecoveryStatus(null);
+
+    try {
+      if (isSaleRecordedLocally(snapshot.saleId)) {
+        throw new Error("This sale already exists in transaction history.");
+      }
+
+      // Verify the current PostgreSQL status.
+      const statusResponse = await fetch(
+        `http://localhost:3001/api/inventory/sale-status/${encodeURIComponent(
+          snapshot.saleId,
+        )}`,
+      );
+
+      if (!statusResponse.ok) {
+        throw new Error("Unable to verify inventory status.");
+      }
+
+      const status = await statusResponse.json();
+
+      if (status.saleId !== snapshot.saleId) {
+        throw new Error("Sale ID mismatch.");
+      }
+
+      // A completed or uncertain sale requires separate reconciliation.
+      if (status.status !== "NOT_FOUND" || status.processed !== false) {
+        throw new Error(
+          "Inventory is already processed or its status is uncertain. " +
+            "Do not retry inventory. Manual reconciliation is required.",
+        );
+      }
+
+      // Retry using the ORIGINAL sale ID and inventory items.
+      const response = await fetch(
+        "http://localhost:3001/api/inventory/complete-sale",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            saleId: snapshot.saleId,
+            items: snapshot.items,
+          }),
+        },
+      );
+
+      const result = await response.json();
+
+      if (
+        !response.ok ||
+        result.success !== true ||
+        result.saleId !== snapshot.saleId
+      ) {
+        throw new Error(
+          result.message || "Inventory recovery was not confirmed.",
+        );
+      }
+
+      // Read the latest local transaction history.
+      const currentTransactions = JSON.parse(
+        localStorage.getItem("nexapos-transactions") || "[]",
+      );
+
+      if (!Array.isArray(currentTransactions)) {
+        throw new Error("Invalid local transaction history.");
+      }
+
+      // Recheck current and archived records before writing.
+      if (isSaleRecordedLocally(snapshot.saleId)) {
+        throw new Error(
+          "The sale already exists locally. Do not record it twice.",
+        );
+      }
+
+      const transaction = buildRecoveredCashTransaction(
+        snapshot,
+        currentTransactions,
+      );
+
+      const payment = snapshot.payments[0];
+
+      const updatedTransactions = [...currentTransactions, transaction];
+
+      // Persist first. Keep the pending snapshot if this fails.
+      localStorage.setItem(
+        "nexapos-transactions",
+        JSON.stringify(updatedTransactions),
+      );
+
+      setTransactions(updatedTransactions);
+
+      // Clear the pending checkout only after successful persistence.
+      localStorage.removeItem("nexapos-pending-sale-id");
+      localStorage.removeItem("nexapos-pending-checkout");
+
+      pendingSaleId.current = null;
+      pendingCheckout.current = null;
+
+      setCheckoutError("");
+      setRecoveryStatus(null);
+
+      setCart(snapshot.cart.map((item) => ({ ...item })));
+      setPaymentLines(snapshot.payments.map((line) => ({ ...line })));
+
+      setSelectedPaymentMethod("Cash");
+      setCashReceived(roundMoney(payment.amountTendered));
+
+      setCashOpen(false);
+      setCreditOpen(false);
+      setPaymentOpen(false);
+      setPaymentComplete(true);
+
+      console.log("Sandbox cash recovery completed:", snapshot.saleId);
+    } catch (error) {
+      console.error("Sandbox recovery failed:", error);
+
+      setCheckoutError(
+        error.message ||
+          "Recovery failed. Keep the pending sale for reconciliation.",
+      );
+    } finally {
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+    }
+  };
+
+  const checkPendingSaleStatus = async () => {
+    if (checkoutInProgress.current) return;
+
+    const snapshot = getPendingCheckout();
+
+    if (!snapshot) {
+      setCheckoutError(
+        "The pending checkout information is missing or invalid. " +
+          "Supervisor reconciliation is required.",
+      );
+      return;
+    }
+
+    try {
+      checkoutInProgress.current = true;
+      setCheckoutSaving(true);
+      setCheckoutError("");
+      setRecoveryStatus(null);
+
+      const response = await fetch(
+        `http://localhost:3001/api/inventory/sale-status/${encodeURIComponent(
+          snapshot.saleId,
+        )}`,
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to verify the pending sale.");
+      }
+
+      const result = await response.json();
+
+      if (result.saleId !== snapshot.saleId) {
+        throw new Error("Sale reference mismatch.");
+      }
+
+      setRecoveryStatus(result);
+
+      if (result.status === "COMPLETED" && result.processed === true) {
+        setCheckoutError(
+          "Inventory processing is confirmed for this sale. " +
+            "Do not process another payment. Verify the original payment " +
+            "and transaction history before reconciliation.",
+        );
+
+        return;
+      }
+
+      if (result.status === "NOT_FOUND" && result.processed === false) {
+        setCheckoutError(
+          "No completed inventory record exists for this sale. " +
+            "The original checkout is preserved. Do not create a new sale " +
+            "or charge the customer again until the payment is verified.",
+        );
+
+        return;
+      }
+
+      setCheckoutError(
+        "The inventory sale has an unexpected status. " +
+          "Supervisor reconciliation is required.",
+      );
+    } catch (error) {
+      console.error("Checkout recovery verification failed:", error);
+
+      setCheckoutError(
+        "Unable to verify the pending transaction. " +
+          "Keep this sale on hold and check the backend connection.",
+      );
+    } finally {
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+    }
+  };
+
+  const isCheckoutLocked = () =>
+    checkoutInProgress.current ||
+    pendingSaleId.current !== null ||
+    paymentComplete;
+
   const roundMoney = (value) => Number(Number(value || 0).toFixed(2));
   const roundCash = (value) => {
     return Math.round(Math.round(Number(value || 0) * 100) / 5) * 0.05;
@@ -461,7 +1385,12 @@ export default function App() {
       scratchPayouts,
   );
 
-  const saveTransaction = (finalPaymentLines) => {
+  const saveTransaction = async (finalPaymentLines) => {
+    if (checkoutInProgress.current || paymentComplete) {
+      return;
+    }
+
+    setCheckoutError("");
     if (productsLoading || productsError || unavailableCartItems.length > 0) {
       return;
     }
@@ -485,7 +1414,123 @@ export default function App() {
     /*
     Do not save an incomplete sale.
   */
-    if (finalAmountApplied + 0.001 < total) {
+    const roundedSaleTotal = roundMoney(total);
+
+    if (finalAmountApplied < roundedSaleTotal) {
+      return;
+    }
+
+    // An unfinished checkout must use the dedicated recovery workflow.
+    // Never reuse its sale ID through normal payment handlers.
+    if (
+      pendingSaleId.current ||
+      pendingCheckout.current ||
+      localStorage.getItem("nexapos-pending-sale-id") ||
+      localStorage.getItem("nexapos-pending-checkout")
+    ) {
+      setCheckoutError(
+        "An unfinished checkout already exists. " +
+          "Use Check Sale Status to review it before continuing. " +
+          "Do not process another payment.",
+      );
+
+      return;
+    }
+
+    // Process inventory before finalizing the local transaction.
+    if (!pendingSaleId.current) {
+      pendingSaleId.current = `SALE-${crypto.randomUUID()}`;
+
+      localStorage.setItem("nexapos-pending-sale-id", pendingSaleId.current);
+    }
+
+    const saleId = pendingSaleId.current;
+
+    // Never process a new checkout using an unrelated pending sale ID.
+    if (pendingCheckout.current && pendingCheckout.current.saleId !== saleId) {
+      setCheckoutError(
+        "The pending checkout reference does not match the current sale. " +
+          "Recovery is required before continuing.",
+      );
+      return;
+    }
+
+    const inventoryItems = cart
+      .filter((item) => !item.special)
+      .map((item) => ({
+        id: String(item.databaseId || item.id),
+        qty: Number(item.qty),
+      }));
+
+    if (!pendingCheckout.current) {
+      pendingCheckout.current = {
+        version: 1,
+        saleId,
+        cashier: "Alex",
+        storeId: activeStore.id,
+        store: activeStore.name,
+        registerId: activeRegister.id,
+        register: activeRegister.name,
+        items: inventoryItems.map((item) => ({ ...item })),
+        cart: cart.map((item) => ({ ...item })),
+        payments: finalPaymentLines.map((line) => ({ ...line })),
+        subtotal: roundMoney(subtotal),
+        tax: roundMoney(tax),
+        deposits: roundMoney(deposits),
+        total: roundMoney(total),
+        paymentApplied: roundMoney(finalAmountApplied),
+        paymentMethod:
+          [...new Set(finalPaymentLines.map((line) => line.method))].length ===
+          1
+            ? finalPaymentLines[0].method
+            : "Mixed Tender",
+        createdAt: new Date().toISOString(),
+      };
+
+      localStorage.setItem(
+        "nexapos-pending-checkout",
+        JSON.stringify(pendingCheckout.current),
+      );
+    }
+
+    checkoutInProgress.current = true;
+    setCheckoutSaving(true);
+    setCheckoutError("");
+
+    try {
+      // Special-only transactions have no database inventory items.
+      if (pendingCheckout.current.items.length > 0) {
+        const response = await fetch(
+          "http://localhost:3001/api/inventory/complete-sale",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              saleId: pendingCheckout.current.saleId,
+              items: pendingCheckout.current.items,
+            }),
+          },
+        );
+
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+
+          throw new Error(data.message || "Unable to process sale inventory.");
+        }
+      }
+
+      // Inventory processing succeeded.
+      // The existing transaction-saving logic continues below.
+    } catch (error) {
+      console.error("Sale inventory processing failed:", error);
+
+      setCheckoutError(error.message || "Unable to complete the sale.");
+
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+
       return;
     }
 
@@ -527,7 +1572,7 @@ export default function App() {
     );
 
     const transaction = {
-      id: `TXN-${Date.now()}`,
+      id: saleId,
       receiptNumber: transactions.length + 1,
       date: new Date().toISOString(),
 
@@ -597,6 +1642,11 @@ export default function App() {
       "nexapos-transactions",
       JSON.stringify(updatedTransactions),
     );
+    pendingSaleId.current = null;
+    pendingCheckout.current = null;
+
+    localStorage.removeItem("nexapos-pending-sale-id");
+    localStorage.removeItem("nexapos-pending-checkout");
 
     setPaymentLines(finalPaymentLines);
     setSelectedPaymentMethod(paymentMethod);
@@ -605,6 +1655,8 @@ export default function App() {
     setPaymentOpen(false);
     setCashOpen(false);
     setCreditOpen(false);
+    checkoutInProgress.current = false;
+    setCheckoutSaving(false);
   };
 
   const visibleProducts = products.filter(
@@ -613,7 +1665,13 @@ export default function App() {
       p.name.toLowerCase().includes(search.toLowerCase()),
   );
   const addProduct = (product) => {
-    if (productsLoading || productsError) {
+    if (
+      checkoutInProgress.current ||
+      pendingSaleId.current ||
+      paymentComplete ||
+      productsLoading ||
+      productsError
+    ) {
       return;
     }
 
@@ -630,7 +1688,15 @@ export default function App() {
         : [...current, { ...product, qty: 1 }];
     });
   };
-  const changeQty = (id, delta) =>
+  const changeQty = (id, delta) => {
+    if (
+      checkoutInProgress.current ||
+      pendingSaleId.current ||
+      paymentComplete
+    ) {
+      return;
+    }
+
     setCart((current) =>
       current
         .map((item) =>
@@ -638,7 +1704,16 @@ export default function App() {
         )
         .filter((item) => item.qty > 0),
     );
+  };
+
   const addLottery = () => {
+    if (
+      checkoutInProgress.current ||
+      pendingSaleId.current ||
+      paymentComplete
+    ) {
+      return;
+    }
     const value = Number(customAmount);
     if (!lotteryAction || !value || value <= 0) return;
     const price = value * lotteryAction.sign;
@@ -1973,6 +3048,14 @@ export default function App() {
         changeQty(itemId, quantityChange);
       }}
       onRemoveItem={(itemId) => {
+        if (
+          checkoutInProgress.current ||
+          pendingSaleId.current ||
+          paymentComplete
+        ) {
+          return;
+        }
+
         setCashReceived(0);
         setSelectedTender("");
 
@@ -1990,6 +3073,7 @@ export default function App() {
       creditSurcharge={creditSurcharge}
       creditTotal={creditTotal}
       onQuickCash={(amount) => {
+        if (isCheckoutLocked()) return;
         if (remainingBalance <= 0) return;
 
         const tenderedAmount = roundMoney(amount);
@@ -2021,6 +3105,7 @@ export default function App() {
         setCashReceived(roundMoney(updatedCashTendered));
       }}
       onExactCash={() => {
+        if (isCheckoutLocked()) return;
         if (remainingBalance <= 0 || cart.length === 0) return;
 
         const amountApplied = roundMoney(remainingBalance);
@@ -2057,6 +3142,7 @@ export default function App() {
         saveTransaction(updatedLines);
       }}
       onResetQuickCash={() => {
+        if (isCheckoutLocked()) return;
         setPaymentLines((currentLines) =>
           currentLines.filter((paymentLine) => paymentLine.method !== "Cash"),
         );
@@ -2066,18 +3152,20 @@ export default function App() {
         setSelectedTender("");
       }}
       onCompleteQuickCash={() => {
+        if (isCheckoutLocked()) return;
         const appliedAmount = paymentLines.reduce(
           (sum, paymentLine) => sum + Number(paymentLine.amountApplied || 0),
           0,
         );
 
-        if (roundMoney(appliedAmount) + 0.001 < total) {
+        if (roundMoney(appliedAmount) < roundMoney(total)) {
           return;
         }
 
         saveTransaction(paymentLines);
       }}
       onCashPayment={() => {
+        if (isCheckoutLocked()) return;
         setSelectedTender("Cash");
         setCashReceived(0);
         setCashInput("");
@@ -2086,6 +3174,7 @@ export default function App() {
         setPaymentOpen(true);
       }}
       onDebitPayment={() => {
+        if (isCheckoutLocked()) return;
         if (remainingBalance <= 0) return;
 
         const debitLine = createPaymentLine({
@@ -2102,12 +3191,14 @@ export default function App() {
         saveTransaction(updatedLines);
       }}
       onCreditPayment={() => {
+        if (isCheckoutLocked()) return;
         setSelectedTender("Credit");
         setCashOpen(false);
         setCreditOpen(true);
         setPaymentOpen(true);
       }}
       onGiftCardPayment={() => {
+        if (isCheckoutLocked()) return;
         if (remainingBalance <= 0) return;
 
         const giftCardLine = createPaymentLine({
@@ -2129,6 +3220,53 @@ export default function App() {
         saveTransaction("Cash Payout");
       }}
     >
+      {checkoutError && (
+        <div className="fixed left-1/2 top-20 z-[100] w-[90%] max-w-xl -translate-x-1/2 rounded-xl border border-red-600 bg-red-950 p-5 shadow-2xl">
+          <div className="font-bold text-red-300">Unable to Complete Sale</div>
+
+          <p className="mt-2 text-sm text-red-100">{checkoutError}</p>
+
+          <p className="mt-2 text-xs text-amber-200">
+            The sale has not been finalized locally. Review the issue before
+            retrying.
+          </p>
+          {pendingCheckout.current && (
+            <button
+              type="button"
+              onClick={assessPendingCheckout}
+              disabled={checkoutSaving}
+              className="mt-4 rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-500 disabled:opacity-40"
+            >
+              {checkoutSaving ? "Checking..." : "Check Sale Status"}
+            </button>
+          )}
+          {recoveryStatus?.status === "INVENTORY_NOT_FOUND" &&
+            pendingCheckout.current && (
+              <button
+                type="button"
+                onClick={recoverSandboxCashCheckout}
+                disabled={checkoutSaving}
+                className="ml-3 mt-4 rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                {checkoutSaving ? "Recovering..." : "Recover Sandbox Cash Sale"}
+              </button>
+            )}
+          {recoveryStatus?.status === "INVENTORY_COMPLETED" &&
+            recoveryStatus?.inventoryProcessed === true &&
+            pendingCheckout.current && (
+              <button
+                type="button"
+                onClick={reconcileCompletedSandboxCashSale}
+                disabled={checkoutSaving}
+                className="ml-3 mt-4 rounded-lg bg-amber-600 px-4 py-2 font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+              >
+                {checkoutSaving
+                  ? "Reconciling..."
+                  : "Reconcile Completed Sandbox Sale"}
+              </button>
+            )}
+        </div>
+      )}
       {/* LOTTERY AMOUNT MODAL */}
       {lotteryAction && (
         <div className="modal">
@@ -2396,7 +3534,22 @@ export default function App() {
               type="button"
               disabled={cashReceived <= 0}
               onClick={() => {
-                if (cashReceived <= 0 || remainingBalance <= 0) {
+                if (isCheckoutLocked()) {
+                  console.warn("Cash payment blocked by checkout lock.");
+                  return;
+                }
+
+                if (cashReceived <= 0) {
+                  return;
+                }
+
+                // Payment was already fully applied.
+                // Finalize using existing payment lines without adding cash again.
+                if (remainingBalance <= 0) {
+                  if (paymentLines.length > 0) {
+                    saveTransaction(paymentLines);
+                  }
+
                   return;
                 }
 
@@ -2449,7 +3602,7 @@ export default function App() {
                 setPaymentOpen(false);
                 setCashInput("");
 
-                if (updatedApplied + 0.001 >= total) {
+                if (roundMoney(updatedApplied) >= roundMoney(total)) {
                   saveTransaction(updatedLines);
                 } else {
                   setCashReceived(
@@ -2466,17 +3619,19 @@ export default function App() {
               }}
               className="mt-5 w-full rounded-xl bg-emerald-600 py-5 text-xl font-bold hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-30"
             >
-              {cashReceived >= roundMoney(roundCash(remainingBalance))
-                ? `Complete Cash Payment · Return $${Math.max(
-                    0,
-                    cashReceived - roundMoney(roundCash(remainingBalance)),
-                  ).toFixed(2)}`
-                : `Apply $${cashReceived.toFixed(
-                    2,
-                  )} Cash · Remaining $${Math.max(
-                    0,
-                    remainingBalance - cashReceived,
-                  ).toFixed(2)}`}
+              {remainingBalance <= 0
+                ? "Complete Cash Payment"
+                : cashReceived >= roundMoney(roundCash(remainingBalance))
+                  ? `Complete Cash Payment · Return $${Math.max(
+                      0,
+                      cashReceived - roundMoney(roundCash(remainingBalance)),
+                    ).toFixed(2)}`
+                  : `Apply $${cashReceived.toFixed(
+                      2,
+                    )} Cash · Remaining $${Math.max(
+                      0,
+                      remainingBalance - cashReceived,
+                    ).toFixed(2)}`}
             </button>
           </div>
         </div>
@@ -2567,6 +3722,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  if (isCheckoutLocked()) return;
                   if (creditPaymentAmount <= 0) return;
 
                   const creditLine = createPaymentLine({
@@ -2694,12 +3850,22 @@ export default function App() {
                   /*
         Clear the current sale only after confirmation.
       */
+                  if (checkoutInProgress.current || pendingSaleId.current) {
+                    setCancelTransactionOpen(false);
+                    setCheckoutError(
+                      "This sale has a pending inventory reference. " +
+                        "Do not cancel or change the cart until its status is resolved.",
+                    );
+                    return;
+                  }
+
                   setCart([]);
                   setSearch("");
                   setLotteryAction(null);
                   setCustomAmount("");
                   setAgeProduct(null);
 
+                  setCheckoutError("");
                   resetPaymentFlow();
 
                   setCancelTransactionOpen(false);

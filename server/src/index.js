@@ -4,6 +4,8 @@ import cors from "cors";
 import { PrismaClient } from "../generated/client/index.js";
 import { PrismaPg } from "@prisma/adapter-pg";
 
+import { createHash } from "node:crypto";
+
 const app = express();
 const PORT = 3001;
 
@@ -906,6 +908,399 @@ app.put("/api/vendors/:id", async (req, res) => {
 
     return res.status(500).json({
       message: "Unable to update vendor.",
+    });
+  }
+});
+
+// GET INVENTORY
+app.get("/api/inventory", async (req, res) => {
+  try {
+    const products = await prisma.product.findMany({
+      where: {
+        trackInventory: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        sku: true,
+        barcode: true,
+        stockQuantity: true,
+        reorderLevel: true,
+        active: true,
+        department: {
+          select: { name: true },
+        },
+        category: {
+          select: { name: true },
+        },
+      },
+      orderBy: {
+        name: "asc",
+      },
+    });
+
+    res.json(products);
+  } catch (error) {
+    console.error("Inventory load failed:", error);
+
+    res.status(500).json({
+      message: "Unable to load inventory.",
+    });
+  }
+});
+
+// ADJUST INVENTORY
+app.post("/api/inventory/adjust", async (req, res) => {
+  try {
+    const { productId, type, quantity, reason } = req.body ?? {};
+
+    if (typeof productId !== "string" || !productId.trim()) {
+      return res.status(400).json({
+        message: "Product is required.",
+      });
+    }
+
+    if (!["RECEIVE", "ADJUST"].includes(type)) {
+      return res.status(400).json({
+        message: "Invalid inventory movement type.",
+      });
+    }
+
+    if (
+      !Number.isInteger(quantity) ||
+      quantity === 0 ||
+      Math.abs(quantity) > 1000000
+    ) {
+      return res.status(400).json({
+        message: "Enter a valid non-zero whole-number quantity.",
+      });
+    }
+
+    if (type === "RECEIVE" && quantity < 0) {
+      return res.status(400).json({
+        message: "Received quantity must be positive.",
+      });
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const product = await tx.product.findUnique({
+        where: { id: productId },
+      });
+
+      if (!product) {
+        throw new Error("PRODUCT_NOT_FOUND");
+      }
+
+      if (!product.trackInventory) {
+        throw new Error("INVENTORY_NOT_ENABLED");
+      }
+
+      const previousQuantity = product.stockQuantity;
+      const newQuantity = previousQuantity + quantity;
+
+      if (newQuantity < 0) {
+        throw new Error("INSUFFICIENT_STOCK");
+      }
+
+      const updatedProduct = await tx.product.update({
+        where: { id: productId },
+        data: {
+          stockQuantity: newQuantity,
+        },
+      });
+
+      const movement = await tx.inventoryMovement.create({
+        data: {
+          productId,
+          type,
+          quantity,
+          previousQuantity,
+          newQuantity,
+          reason:
+            typeof reason === "string" && reason.trim() ? reason.trim() : null,
+        },
+      });
+
+      return {
+        product: updatedProduct,
+        movement,
+      };
+    });
+
+    return res.json(result);
+  } catch (error) {
+    const knownErrors = {
+      PRODUCT_NOT_FOUND: [404, "Product not found."],
+      INVENTORY_NOT_ENABLED: [400, "Inventory tracking is not enabled."],
+      INSUFFICIENT_STOCK: [400, "Stock cannot become negative."],
+    };
+
+    if (knownErrors[error.message]) {
+      const [status, message] = knownErrors[error.message];
+
+      return res.status(status).json({ message });
+    }
+
+    console.error("Inventory adjustment failed:", error);
+
+    return res.status(500).json({
+      message: "Unable to adjust inventory.",
+    });
+  }
+});
+
+// GET INVENTORY MOVEMENTS
+app.get("/api/inventory/movements", async (req, res) => {
+  try {
+    const movements = await prisma.inventoryMovement.findMany({
+      include: {
+        product: {
+          select: {
+            name: true,
+            sku: true,
+          },
+        },
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: 100,
+    });
+
+    res.json(movements);
+  } catch (error) {
+    console.error("Inventory movements load failed:", error);
+
+    res.status(500).json({
+      message: "Unable to load inventory movements.",
+    });
+  }
+});
+
+// COMPLETE POS SALE INVENTORY
+app.post("/api/inventory/complete-sale", async (req, res) => {
+  const { saleId, items } = req.body ?? {};
+
+  if (typeof saleId !== "string" || !/^[A-Za-z0-9_-]{8,100}$/.test(saleId)) {
+    return res.status(400).json({
+      message: "A valid sale ID is required.",
+    });
+  }
+
+  if (!Array.isArray(items) || items.length === 0 || items.length > 200) {
+    return res.status(400).json({
+      message: "Sale must contain between 1 and 200 items.",
+    });
+  }
+
+  const quantities = new Map();
+
+  for (const item of items) {
+    if (
+      typeof item.id !== "string" ||
+      !Number.isInteger(item.qty) ||
+      item.qty <= 0 ||
+      item.qty > 1000000
+    ) {
+      return res.status(400).json({
+        message: "Invalid sale item or quantity.",
+      });
+    }
+
+    quantities.set(item.id, (quantities.get(item.id) || 0) + item.qty);
+  }
+
+  const normalizedItems = [...quantities.entries()]
+    .map(([id, qty]) => ({ id, qty }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const payloadHash = createHash("sha256")
+    .update(JSON.stringify(normalizedItems))
+    .digest("hex");
+
+  try {
+    const result = await prisma.$transaction(
+      async (tx) => {
+        const existingSale = await tx.inventorySale.findUnique({
+          where: { id: saleId },
+        });
+
+        if (existingSale) {
+          if (existingSale.payloadHash !== payloadHash) {
+            throw new Error("SALE_ID_CONFLICT");
+          }
+
+          return {
+            alreadyProcessed: true,
+            movements: [],
+          };
+        }
+
+        // Reserve this sale ID inside the same transaction.
+        await tx.inventorySale.create({
+          data: {
+            id: saleId,
+            payloadHash,
+            status: "COMPLETED",
+          },
+        });
+
+        const movements = [];
+
+        for (const item of normalizedItems) {
+          const product = await tx.product.findUnique({
+            where: { id: item.id },
+          });
+
+          if (!product || !product.active) {
+            throw new Error("PRODUCT_UNAVAILABLE");
+          }
+
+          if (!product.trackInventory) {
+            continue;
+          }
+
+          // Atomic conditional decrement.
+          const updateResult = await tx.product.updateMany({
+            where: {
+              id: item.id,
+              stockQuantity: {
+                gte: item.qty,
+              },
+            },
+            data: {
+              stockQuantity: {
+                decrement: item.qty,
+              },
+            },
+          });
+
+          if (updateResult.count !== 1) {
+            throw new Error("INSUFFICIENT_STOCK");
+          }
+
+          const updatedProduct = await tx.product.findUnique({
+            where: { id: item.id },
+            select: { stockQuantity: true },
+          });
+
+          const newQuantity = updatedProduct.stockQuantity;
+          const previousQuantity = newQuantity + item.qty;
+
+          const movement = await tx.inventoryMovement.create({
+            data: {
+              productId: item.id,
+              saleId,
+              type: "SALE",
+              quantity: -item.qty,
+              previousQuantity,
+              newQuantity,
+              reason: "POS sale",
+            },
+          });
+
+          movements.push(movement);
+        }
+
+        return {
+          alreadyProcessed: false,
+          movements,
+        };
+      },
+      {
+        isolationLevel: "Serializable",
+        maxWait: 5000,
+        timeout: 10000,
+      },
+    );
+
+    return res.json({
+      success: true,
+      saleId,
+      ...result,
+    });
+  } catch (error) {
+    if (error.code === "P2002") {
+      return res.status(409).json({
+        message: "Sale ID already exists. Retry with the same sale details.",
+      });
+    }
+
+    if (error.code === "P2034") {
+      return res.status(409).json({
+        message: "Inventory changed during checkout. Please retry.",
+      });
+    }
+
+    const knownErrors = {
+      SALE_ID_CONFLICT: [409, "Sale ID was used with different items."],
+      PRODUCT_UNAVAILABLE: [409, "A product is no longer available."],
+      INSUFFICIENT_STOCK: [409, "Insufficient inventory for this sale."],
+    };
+
+    if (knownErrors[error.message]) {
+      const [status, message] = knownErrors[error.message];
+
+      return res.status(status).json({ message });
+    }
+
+    console.error("POS inventory completion failed:", error);
+
+    return res.status(500).json({
+      message: "Unable to complete inventory processing.",
+    });
+  }
+});
+
+// CHECK INVENTORY SALE STATUS
+app.get("/api/inventory/sale-status/:saleId", async (req, res) => {
+  try {
+    const { saleId } = req.params;
+
+    if (typeof saleId !== "string" || !/^[A-Za-z0-9_-]{8,100}$/.test(saleId)) {
+      return res.status(400).json({
+        message: "Invalid sale ID.",
+      });
+    }
+
+    const sale = await prisma.inventorySale.findUnique({
+      where: {
+        id: saleId,
+      },
+    });
+
+    if (!sale) {
+      return res.json({
+        saleId,
+        status: "NOT_FOUND",
+        processed: false,
+      });
+    }
+
+    const movements = await prisma.inventoryMovement.findMany({
+      where: {
+        saleId,
+      },
+      select: {
+        productId: true,
+        quantity: true,
+        previousQuantity: true,
+        newQuantity: true,
+      },
+    });
+
+    return res.json({
+      saleId,
+      status: sale.status,
+      processed: sale.status === "COMPLETED",
+      payloadHash: sale.payloadHash,
+      movements,
+    });
+  } catch (error) {
+    console.error("Sale status lookup failed:", error);
+
+    return res.status(500).json({
+      message: "Unable to verify inventory sale status.",
     });
   }
 });
