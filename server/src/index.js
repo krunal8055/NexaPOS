@@ -2827,6 +2827,23 @@ app.post(
 // All sale-writing paths must acquire the same register lock
 // before this endpoint is enabled for actual closing.
 
+// Reject stale Z Report snapshots.
+// Completed sales after the proposed closing time must not be omitted.
+const newerSaleCount = await tx.sale.count({
+  where: {
+    storeId: session.storeId,
+    registerId: session.registerId,
+    status: "COMPLETED",
+    completedAt: {
+      gt: new Date(snapshot.closedAt),
+    },
+  },
+});
+
+if (newerSaleCount > 0) {
+  throw new Error("STALE_ZREPORT_SNAPSHOT");
+}
+
 app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
   if (process.env.NODE_ENV === "production") {
     return res.status(403).json({
@@ -3294,6 +3311,7 @@ app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
       "DATABASE_SALE_MISMATCH",
       "TENDER_MISMATCH",
       "CASH_MISMATCH",
+      "STALE_ZREPORT_SNAPSHOT",
     ]);
 
     if (error.message === "SESSION_NOT_FOUND") {

@@ -2604,7 +2604,7 @@ export default function App() {
 
       // TEMPORARY: Build a read-only Z Report preview.
       // No report is saved and no transactions are cleared.
-      const zReportPreview = {
+      let zReportPreview = {
         id: `Z-PREVIEW-${Date.now()}`,
         generatedAt: new Date().toISOString(),
 
@@ -2751,6 +2751,154 @@ export default function App() {
           zValidationResult.message || "Z Report backend validation failed.",
         );
       }
+
+      // TEMPORARY: Preserve a validated Z Report snapshot for recovery.
+      // This does not finalize the register or create a database Z Report.
+      const pendingZReportKey = `nexapos-pending-zreport-${sessionId}`;
+
+      const existingPendingSnapshot = localStorage.getItem(pendingZReportKey);
+
+      if (existingPendingSnapshot) {
+        const savedSnapshot = JSON.parse(existingPendingSnapshot);
+
+        const savedIds = savedSnapshot.transactions
+          .map((transaction) => transaction.id)
+          .sort();
+
+        const currentIds = zReportPreview.transactions
+          .map((transaction) => transaction.id)
+          .sort();
+
+        if (
+          savedSnapshot.storeId !== zReportPreview.storeId ||
+          savedSnapshot.registerId !== zReportPreview.registerId ||
+          savedSnapshot.openedAt !== zReportPreview.openedAt ||
+          JSON.stringify(savedIds) !== JSON.stringify(currentIds)
+        ) {
+          throw new Error(
+            "Pending Z Report differs from the current session. Finalization is blocked.",
+          );
+        }
+
+        // Keep the original timestamp and report identity.
+        zReportPreview = savedSnapshot;
+      } else {
+        localStorage.setItem(pendingZReportKey, JSON.stringify(zReportPreview));
+      }
+
+      console.log("Z REPORT RECOVERY SNAPSHOT", {
+        sessionId,
+        reportId: zReportPreview.id,
+        closedAt: zReportPreview.closedAt,
+        transactionCount: zReportPreview.transactions.length,
+        reusedExistingSnapshot: Boolean(existingPendingSnapshot),
+      });
+
+      // Prevent finalization if current-session transactions changed
+      // after the saved Z Report snapshot was created.
+      const savedSnapshotIds = new Set(
+        zReportPreview.transactions.map((transaction) => transaction.id),
+      );
+
+      // Compare saved and current transaction financial details.
+      const getTransactionFingerprint = (transaction) =>
+        JSON.stringify({
+          id: transaction.id,
+          date: transaction.date,
+          storeId: transaction.storeId,
+          registerId: transaction.registerId,
+
+          subtotal: Number(transaction.subtotal),
+          tax: Number(transaction.tax),
+          deposits: Number(transaction.deposits),
+          total: Number(transaction.total),
+          cashRounding: Number(transaction.cashRounding || 0),
+
+          items: (transaction.items || [])
+            .map((item) => ({
+              id: item.id,
+              databaseId: item.databaseId,
+              qty: Number(item.qty),
+              price: Number(item.price),
+              type: item.type,
+            }))
+            .sort((a, b) => String(a.id).localeCompare(String(b.id))),
+
+          payments: (transaction.payments || [])
+            .map((payment) => ({
+              id: payment.id,
+              method: payment.method,
+              amountApplied: Number(payment.amountApplied),
+              amountTendered: Number(payment.amountTendered),
+              changeGiven: Number(payment.changeGiven || 0),
+              surchargeAmount: Number(payment.surchargeAmount || 0),
+              cashRounding: Number(payment.cashRounding || 0),
+            }))
+            .sort((a, b) => String(a.id).localeCompare(String(b.id))),
+        });
+
+      const savedFingerprints = zReportPreview.transactions
+        .map(getTransactionFingerprint)
+        .sort();
+
+      const currentFingerprints = zReportTransactions
+        .map(getTransactionFingerprint)
+        .sort();
+
+      if (
+        JSON.stringify(savedFingerprints) !==
+        JSON.stringify(currentFingerprints)
+      ) {
+        throw new Error(
+          "Transaction details changed after the Z Report snapshot was saved. Finalization is blocked.",
+        );
+      }
+
+      // Prevent submitting a saved Z Report if closing details changed.
+      const closingDetailsChanged =
+        Math.round(Number(zReportPreview.countedDrawerCash) * 100) !==
+          Math.round(Number(countedClosingCash) * 100) ||
+        JSON.stringify(zReportPreview.denominations) !==
+          JSON.stringify(closingDraft.denominations) ||
+        zReportPreview.closingNotes !== (closingDraft.notes || "");
+
+      if (closingDetailsChanged) {
+        throw new Error(
+          "Closing cash details changed after the Z Report snapshot was saved. Review the pending snapshot before finalization.",
+        );
+      }
+
+      // Revalidate the exact snapshot that would be submitted.
+      const savedValidationResponse = await fetch(
+        `http://localhost:3001/api/register-sessions/${encodeURIComponent(sessionId)}/validate-zreport`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            snapshot: zReportPreview,
+          }),
+        },
+      );
+
+      const savedValidationResult = await savedValidationResponse
+        .json()
+        .catch(() => ({}));
+
+      if (!savedValidationResponse.ok || !savedValidationResult.valid) {
+        throw new Error(
+          savedValidationResult.message ||
+            "Saved Z Report snapshot failed validation.",
+        );
+      }
+
+      console.log("Z REPORT SAVED SNAPSHOT VALIDATION", {
+        httpStatus: savedValidationResponse.status,
+        valid: savedValidationResult.valid,
+        transactionCount: savedValidationResult.transactionCount,
+        reusedSnapshot: Boolean(existingPendingSnapshot),
+      });
 
       console.log("Z REPORT PREVIEW", {
         reportId: zReportPreview.id,
