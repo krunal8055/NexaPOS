@@ -1033,6 +1033,10 @@ app.post("/api/inventory/adjust", async (req, res) => {
     return res.json(result);
   } catch (error) {
     const knownErrors = {
+      REGISTER_SESSION_NOT_OPEN: [
+        409,
+        "The register has no active PostgreSQL session.",
+      ],
       PRODUCT_NOT_FOUND: [404, "Product not found."],
       INVENTORY_NOT_ENABLED: [400, "Inventory tracking is not enabled."],
       INSUFFICIENT_STOCK: [400, "Stock cannot become negative."],
@@ -1082,7 +1086,21 @@ app.get("/api/inventory/movements", async (req, res) => {
 
 // COMPLETE POS SALE INVENTORY
 app.post("/api/inventory/complete-sale", async (req, res) => {
-  const { saleId, items } = req.body ?? {};
+  const { saleId, items, storeId, registerId } = req.body ?? {};
+
+  if (
+    typeof storeId !== "string" ||
+    !storeId.trim() ||
+    storeId.length > 200 ||
+    typeof registerId !== "string" ||
+    !registerId.trim() ||
+    registerId.length > 200
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Valid store and register IDs are required.",
+    });
+  }
 
   if (typeof saleId !== "string" || !/^[A-Za-z0-9_-]{8,100}$/.test(saleId)) {
     return res.status(400).json({
@@ -1124,6 +1142,35 @@ app.post("/api/inventory/complete-sale", async (req, res) => {
   try {
     const result = await prisma.$transaction(
       async (tx) => {
+        // Coordinate inventory processing with sales and Z Report closure.
+        await tx.$queryRaw`
+  SELECT pg_advisory_xact_lock(
+    hashtext(${storeId}),
+    hashtext(${registerId})
+  )
+`;
+
+        // Check whether this sale was already processed.
+        // Preserve idempotent recovery for completed inventory operations.
+        const existingInventorySale = await tx.inventorySale.findUnique({
+          where: { id: saleId },
+        });
+
+        if (!existingInventorySale) {
+          // New inventory deductions require an open register session.
+          const activeSession = await tx.registerSession.findFirst({
+            where: {
+              storeId,
+              registerId,
+              status: "OPEN",
+              closedAt: null,
+            },
+          });
+
+          if (!activeSession) {
+            throw new Error("REGISTER_SESSION_NOT_OPEN");
+          }
+        }
         const existingSale = await tx.inventorySale.findUnique({
           where: { id: saleId },
         });
@@ -1236,6 +1283,10 @@ app.post("/api/inventory/complete-sale", async (req, res) => {
     }
 
     const knownErrors = {
+      REGISTER_SESSION_NOT_OPEN: [
+        409,
+        "The register has no active PostgreSQL session.",
+      ],
       SALE_ID_CONFLICT: [409, "Sale ID was used with different items."],
       PRODUCT_UNAVAILABLE: [409, "A product is no longer available."],
       INSUFFICIENT_STOCK: [409, "Insufficient inventory for this sale."],
@@ -2029,6 +2080,1250 @@ app.get("/api/sales/:saleId", async (req, res) => {
     });
   }
 });
+
+// CREATE OR VERIFY REGISTER SESSION
+// Sandbox only. Does not close registers or create Z Reports.
+app.post("/api/register-sessions", async (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({
+      success: false,
+      message: "Sandbox register sessions are disabled in production.",
+    });
+  }
+
+  try {
+    const { storeId, registerId, openedAt, openingFloat } = req.body ?? {};
+
+    if (
+      typeof storeId !== "string" ||
+      !storeId.trim() ||
+      typeof registerId !== "string" ||
+      !registerId.trim() ||
+      storeId.length > 200 ||
+      registerId.length > 200
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid store and register IDs are required.",
+      });
+    }
+
+    const openedDate = new Date(openedAt);
+
+    if (
+      typeof openedAt !== "string" ||
+      !Number.isFinite(openedDate.getTime()) ||
+      openedDate.getTime() > Date.now()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid register opening timestamp is required.",
+      });
+    }
+
+    if (!isValidSaleMoney(openingFloat)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid opening float.",
+      });
+    }
+
+    const normalizedFloat = (saleMoneyToCents(openingFloat) / 100).toFixed(2);
+
+    // Stable identifier for retries of the same register opening.
+    const sessionId = createHash("sha256")
+      .update(
+        JSON.stringify([
+          storeId.trim(),
+          registerId.trim(),
+          openedDate.toISOString(),
+        ]),
+      )
+      .digest("hex");
+
+    const existingSession = await prisma.registerSession.findUnique({
+      where: { id: sessionId },
+    });
+
+    if (existingSession) {
+      if (
+        existingSession.storeId !== storeId.trim() ||
+        existingSession.registerId !== registerId.trim() ||
+        existingSession.openedAt.getTime() !== openedDate.getTime() ||
+        Number(existingSession.openingFloat) !== Number(normalizedFloat)
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "Register session details conflict.",
+        });
+      }
+
+      return res.json({
+        success: true,
+        alreadyExists: true,
+        session: existingSession,
+      });
+    }
+
+    // Avoid creating another open session for the same register.
+    const openSession = await prisma.registerSession.findFirst({
+      where: {
+        storeId: storeId.trim(),
+        registerId: registerId.trim(),
+        status: "OPEN",
+      },
+    });
+
+    if (openSession) {
+      return res.status(409).json({
+        success: false,
+        message: "This register already has an open database session.",
+      });
+    }
+
+    const session = await prisma.registerSession.create({
+      data: {
+        id: sessionId,
+        storeId: storeId.trim(),
+        registerId: registerId.trim(),
+        openedAt: openedDate,
+        openingFloat: normalizedFloat,
+        status: "OPEN",
+      },
+    });
+
+    return res.status(201).json({
+      success: true,
+      alreadyExists: false,
+      session,
+    });
+  } catch (error) {
+    if (error.code === "P2002") {
+      return res.status(409).json({
+        success: false,
+        message: "Concurrent register session creation detected.",
+      });
+    }
+
+    console.error("Register session creation failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to create register session.",
+    });
+  }
+});
+
+// GET REGISTER SESSION
+// Read-only: does not open or close a register.
+app.get("/api/register-sessions/:sessionId", async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+
+    if (typeof sessionId !== "string" || !/^[a-f0-9]{64}$/.test(sessionId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid register session ID.",
+      });
+    }
+
+    const session = await prisma.registerSession.findUnique({
+      where: { id: sessionId },
+      include: {
+        zReport: true,
+      },
+    });
+
+    if (!session) {
+      return res.status(404).json({
+        success: false,
+        message: "Register session not found.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      session,
+    });
+  } catch (error) {
+    console.error("Register session lookup failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve register session.",
+    });
+  }
+});
+
+// VALIDATE Z REPORT PREVIEW
+// Read-only: does not create a Z Report or close a register.
+app.post(
+  "/api/register-sessions/:sessionId/validate-zreport",
+  async (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const { snapshot } = req.body ?? {};
+
+      if (typeof sessionId !== "string" || !/^[a-f0-9]{64}$/.test(sessionId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid register session ID.",
+        });
+      }
+
+      const session = await prisma.registerSession.findUnique({
+        where: { id: sessionId },
+        include: { zReport: true },
+      });
+
+      if (!session) {
+        return res.status(404).json({
+          success: false,
+          message: "Register session not found.",
+        });
+      }
+
+      if (session.status !== "OPEN" || session.zReport) {
+        return res.status(409).json({
+          success: false,
+          message: "Register session is already finalized.",
+        });
+      }
+
+      if (
+        !snapshot ||
+        typeof snapshot !== "object" ||
+        Array.isArray(snapshot)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid Z Report snapshot is required.",
+        });
+      }
+
+      if (
+        snapshot.storeId !== session.storeId ||
+        snapshot.registerId !== session.registerId ||
+        new Date(snapshot.openedAt).getTime() !== session.openedAt.getTime() ||
+        Number(snapshot.openingFloat) !== Number(session.openingFloat)
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "Z Report does not match the register session.",
+        });
+      }
+
+      if (
+        !Array.isArray(snapshot.transactions) ||
+        snapshot.transactions.length === 0 ||
+        snapshot.transactionCount !== snapshot.transactions.length
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid Z Report transaction count.",
+        });
+      }
+
+      const saleIds = snapshot.transactions.map(
+        (transaction) => transaction.id,
+      );
+
+      if (
+        saleIds.some((id) => typeof id !== "string" || !id.trim()) ||
+        new Set(saleIds).size !== saleIds.length
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid or duplicate sale IDs.",
+        });
+      }
+
+      const openingTime = session.openedAt.getTime();
+      const closingTime = new Date(snapshot.closedAt).getTime();
+
+      if (
+        !Number.isFinite(closingTime) ||
+        closingTime < openingTime ||
+        closingTime > Date.now()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid register closing timestamp.",
+        });
+      }
+
+      for (const transaction of snapshot.transactions) {
+        const transactionTime = new Date(transaction.date).getTime();
+
+        if (
+          transaction.storeId !== session.storeId ||
+          transaction.registerId !== session.registerId ||
+          !Number.isFinite(transactionTime) ||
+          transactionTime < openingTime ||
+          transactionTime > closingTime
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Transaction does not belong to this register session.",
+          });
+        }
+      }
+
+      // Validate financial amounts before performing calculations.
+      // Legacy transaction tax may contain up to four decimal places.
+      const isValidReportAmount = (value, allowNegative = false) => {
+        if (
+          (typeof value !== "number" && typeof value !== "string") ||
+          String(value).trim() === ""
+        ) {
+          return false;
+        }
+
+        const text = String(value).trim();
+
+        if (!/^-?\d+(\.\d{1,4})?$/.test(text)) {
+          return false;
+        }
+
+        const amount = Number(text);
+
+        return (
+          Number.isFinite(amount) &&
+          Math.abs(amount) <= 9999999999.99 &&
+          (allowNegative || amount >= 0)
+        );
+      };
+
+      // Validate transaction financial fields.
+      for (const transaction of snapshot.transactions) {
+        if (
+          !isValidReportAmount(transaction.subtotal, true) ||
+          !isValidReportAmount(transaction.tax, true) ||
+          !isValidReportAmount(transaction.deposits, true) ||
+          !isValidReportAmount(transaction.total, true)
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid transaction financial amounts.",
+          });
+        }
+      }
+
+      // Validate report-level financial fields.
+      const requiredReportAmounts = [
+        "openingFloat",
+        "grossSales",
+        "hstCollected",
+        "bottleDeposits",
+        "cashSales",
+        "debitSales",
+        "creditAppliedSales",
+        "creditSales",
+        "creditSurcharges",
+        "giftCardSales",
+        "expectedDrawerCash",
+        "countedDrawerCash",
+      ];
+
+      for (const field of requiredReportAmounts) {
+        if (!isValidReportAmount(snapshot[field])) {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid Z Report amount: ${field}.`,
+          });
+        }
+      }
+
+      // Signed values are permitted for rounding and variance.
+      const signedReportAmounts = [
+        "positiveCashRounding",
+        "negativeCashRounding",
+        "netCashRounding",
+        "lottoSales",
+        "lottoPayouts",
+        "scratchSales",
+        "scratchPayouts",
+        "variance",
+      ];
+
+      for (const field of signedReportAmounts) {
+        if (!isValidReportAmount(snapshot[field], true)) {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid Z Report amount: ${field}.`,
+          });
+        }
+      }
+
+      // Match NexaPOS legacy reporting: sum first, then round.
+      const sumTransactionAmount = (field) =>
+        Math.round(
+          snapshot.transactions.reduce(
+            (sum, transaction) => sum + Number(transaction[field] || 0),
+            0,
+          ) * 100,
+        );
+
+      const grossCents = sumTransactionAmount("subtotal");
+      const taxCents = sumTransactionAmount("tax");
+      const depositCents = sumTransactionAmount("deposits");
+
+      const reportMoneyToCents = (value) => Math.round(Number(value) * 100);
+
+      if (
+        reportMoneyToCents(snapshot.grossSales) !== grossCents ||
+        reportMoneyToCents(snapshot.hstCollected) !== taxCents ||
+        reportMoneyToCents(snapshot.bottleDeposits) !== depositCents
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Z Report financial totals do not match transactions.",
+        });
+      }
+
+      // Verify all completed PostgreSQL sales for this register session.
+      // Read-only: no database records are modified.
+      const databaseSales = await prisma.sale.findMany({
+        where: {
+          storeId: session.storeId,
+          registerId: session.registerId,
+          status: "COMPLETED",
+          completedAt: {
+            gte: session.openedAt,
+            lte: new Date(snapshot.closedAt),
+          },
+        },
+        include: {
+          items: true,
+          payments: true,
+        },
+      });
+
+      const snapshotSalesById = new Map(
+        snapshot.transactions.map((transaction) => [
+          transaction.id,
+          transaction,
+        ]),
+      );
+
+      for (const databaseSale of databaseSales) {
+        const snapshotSale = snapshotSalesById.get(databaseSale.id);
+
+        if (!snapshotSale) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "A completed PostgreSQL sale is missing from the Z Report.",
+          });
+        }
+
+        const amountsMatch = [
+          ["subtotal", "subtotal"],
+          ["tax", "tax"],
+          ["deposits", "deposits"],
+          ["total", "total"],
+        ].every(
+          ([snapshotField, databaseField]) =>
+            Math.round(Number(snapshotSale[snapshotField]) * 100) ===
+            Math.round(Number(databaseSale[databaseField]) * 100),
+        );
+
+        if (!amountsMatch) {
+          return res.status(409).json({
+            success: false,
+            message: "Z Report sale amounts do not match PostgreSQL.",
+          });
+        }
+
+        if (
+          snapshotSale.storeId !== databaseSale.storeId ||
+          snapshotSale.registerId !== databaseSale.registerId
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "Z Report sale register details do not match PostgreSQL.",
+          });
+        }
+        // Verify PostgreSQL sale items against the Z Report snapshot.
+        const snapshotItems = (snapshotSale.items || [])
+          .map((item) => ({
+            productId: item.databaseId || item.id,
+            quantity: Number(item.qty),
+            unitPriceCents: Math.round(Number(item.price) * 100),
+          }))
+          .sort((a, b) => a.productId.localeCompare(b.productId));
+
+        const databaseItems = databaseSale.items
+          .map((item) => ({
+            productId: item.productId,
+            quantity: item.quantity,
+            unitPriceCents: Math.round(Number(item.unitPrice) * 100),
+          }))
+          .sort((a, b) => a.productId.localeCompare(b.productId));
+
+        if (JSON.stringify(snapshotItems) !== JSON.stringify(databaseItems)) {
+          return res.status(409).json({
+            success: false,
+            message: "Z Report sale items do not match PostgreSQL.",
+          });
+        }
+
+        // Verify PostgreSQL payment lines against the Z Report snapshot.
+        const normalizePayments = (payments) =>
+          payments
+            .map((payment) => ({
+              id: payment.id,
+              method: payment.method,
+              amountAppliedCents: Math.round(
+                Number(payment.amountApplied) * 100,
+              ),
+              amountTenderedCents: Math.round(
+                Number(payment.amountTendered) * 100,
+              ),
+              changeGivenCents: Math.round(
+                Number(payment.changeGiven || 0) * 100,
+              ),
+              surchargeCents: Math.round(
+                Number(payment.surchargeAmount || 0) * 100,
+              ),
+              cashRoundingCents: Math.round(
+                Number(payment.cashRounding || 0) * 100,
+              ),
+            }))
+            .sort((a, b) => a.id.localeCompare(b.id));
+
+        if (
+          JSON.stringify(normalizePayments(snapshotSale.payments || [])) !==
+          JSON.stringify(normalizePayments(databaseSale.payments))
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "Z Report payment lines do not match PostgreSQL.",
+          });
+        }
+      }
+
+      // Identify legacy transactions without PostgreSQL Sale records.
+      const databaseSaleIds = new Set(databaseSales.map((sale) => sale.id));
+
+      const legacyTransactions = snapshot.transactions.filter(
+        (transaction) => !databaseSaleIds.has(transaction.id),
+      );
+
+      console.log("Z REPORT LEGACY TRANSACTION CHECK", {
+        sessionId,
+        databaseSales: databaseSales.length,
+        legacyTransactions: legacyTransactions.length,
+        legacySaleIds: legacyTransactions.map((transaction) => transaction.id),
+      });
+
+      console.log("Z REPORT DATABASE RECONCILIATION", {
+        sessionId,
+        databaseSalesVerified: databaseSales.length,
+        snapshotTransactions: snapshot.transactions.length,
+      });
+
+      // Recalculate report tender totals from transaction payment lines.
+      const tenderTotals = {
+        Cash: 0,
+        Debit: 0,
+        Credit: 0,
+        "Gift Card": 0,
+      };
+
+      let creditSurchargeCents = 0;
+      let mixedTenderCount = 0;
+
+      for (const transaction of snapshot.transactions) {
+        const paymentLines =
+          Array.isArray(transaction.payments) && transaction.payments.length > 0
+            ? transaction.payments
+            : transaction.paymentMethod
+              ? [
+                  {
+                    method: transaction.paymentMethod,
+                    amountApplied:
+                      transaction.baseTotal ??
+                      transaction.unroundedTotal ??
+                      transaction.total ??
+                      0,
+                    surchargeAmount: transaction.creditSurcharge || 0,
+                  },
+                ]
+              : [];
+
+        const methods = new Set();
+
+        for (const payment of paymentLines) {
+          if (!(payment.method in tenderTotals)) {
+            return res.status(400).json({
+              success: false,
+              message: "Unsupported Z Report payment method.",
+            });
+          }
+
+          const appliedCents = Math.round(Number(payment.amountApplied) * 100);
+          const surchargeCents = Math.round(
+            Number(payment.surchargeAmount || 0) * 100,
+          );
+
+          if (
+            !Number.isSafeInteger(appliedCents) ||
+            appliedCents < 0 ||
+            !Number.isSafeInteger(surchargeCents) ||
+            surchargeCents < 0
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Invalid Z Report payment amount.",
+            });
+          }
+
+          tenderTotals[payment.method] += appliedCents;
+
+          if (payment.method === "Credit") {
+            creditSurchargeCents += surchargeCents;
+          }
+
+          methods.add(payment.method);
+        }
+
+        if (methods.size > 1) {
+          mixedTenderCount += 1;
+        }
+      }
+
+      const matchesReportCents = (field, expectedCents) =>
+        Math.round(Number(snapshot[field]) * 100) === expectedCents;
+
+      if (
+        !matchesReportCents("cashSales", tenderTotals.Cash) ||
+        !matchesReportCents("debitSales", tenderTotals.Debit) ||
+        !matchesReportCents("creditAppliedSales", tenderTotals.Credit) ||
+        !matchesReportCents("giftCardSales", tenderTotals["Gift Card"]) ||
+        !matchesReportCents("creditSurcharges", creditSurchargeCents) ||
+        !matchesReportCents(
+          "creditSales",
+          tenderTotals.Credit + creditSurchargeCents,
+        ) ||
+        snapshot.mixedTenderTransactionCount !== mixedTenderCount
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Z Report tender totals do not match transaction payments.",
+        });
+      }
+
+      console.log("Z REPORT TENDER RECONCILIATION", {
+        sessionId,
+        cashCents: tenderTotals.Cash,
+        debitCents: tenderTotals.Debit,
+        creditAppliedCents: tenderTotals.Credit,
+        giftCardCents: tenderTotals["Gift Card"],
+        creditSurchargeCents,
+        mixedTenderCount,
+      });
+
+      // Recalculate cash rounding from transaction snapshots.
+      let positiveRounding = 0;
+      let negativeRounding = 0;
+
+      let lottoPayouts = 0;
+      let scratchPayouts = 0;
+
+      for (const transaction of snapshot.transactions) {
+        const rounding = Number(transaction.cashRounding || 0);
+
+        if (!Number.isFinite(rounding)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid transaction cash rounding.",
+          });
+        }
+
+        if (rounding > 0) {
+          positiveRounding += rounding;
+        } else {
+          negativeRounding += rounding;
+        }
+
+        for (const item of transaction.items || []) {
+          const amount = Number(item.price || 0) * Number(item.qty || 0);
+
+          if (item.type === "lotto-pay") {
+            lottoPayouts += amount;
+          }
+
+          if (item.type === "scratch-pay") {
+            scratchPayouts += amount;
+          }
+        }
+      }
+
+      const toCents = (amount) => Math.round(amount * 100);
+
+      const netRounding = positiveRounding + negativeRounding;
+
+      const expectedDrawerCents =
+        toCents(session.openingFloat) +
+        tenderTotals.Cash +
+        toCents(netRounding) +
+        toCents(lottoPayouts) +
+        toCents(scratchPayouts);
+
+      const countedDrawerCents = toCents(snapshot.countedDrawerCash);
+
+      const varianceCents = countedDrawerCents - expectedDrawerCents;
+
+      if (
+        toCents(snapshot.positiveCashRounding) !== toCents(positiveRounding) ||
+        toCents(snapshot.negativeCashRounding) !== toCents(negativeRounding) ||
+        toCents(snapshot.netCashRounding) !== toCents(netRounding) ||
+        toCents(snapshot.lottoPayouts) !== toCents(lottoPayouts) ||
+        toCents(snapshot.scratchPayouts) !== toCents(scratchPayouts) ||
+        toCents(snapshot.expectedDrawerCash) !== expectedDrawerCents ||
+        toCents(snapshot.variance) !== varianceCents
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Z Report cash reconciliation does not match transactions.",
+        });
+      }
+
+      console.log("Z REPORT DRAWER RECONCILIATION", {
+        sessionId,
+        expectedDrawerCents,
+        countedDrawerCents,
+        varianceCents,
+      });
+
+      return res.json({
+        success: true,
+        valid: true,
+        sessionId,
+        transactionCount: saleIds.length,
+        message: "Z Report preview validation passed.",
+      });
+    } catch (error) {
+      console.error("Z Report preview validation failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to validate Z Report preview.",
+      });
+    }
+  },
+);
+
+// NEW ENDPOINT STARTS HERE
+// FINALIZE REGISTER SESSION AND CREATE Z REPORT
+// FINALIZE REGISTER SESSION AND CREATE Z REPORT
+// Sandbox implementation.
+//
+// The Z Report and register closure are committed atomically.
+// A retry with the identical snapshot returns the existing report.
+//
+// IMPORTANT:
+// All sale-writing paths must acquire the same register lock
+// before this endpoint is enabled for actual closing.
+
+app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({
+      success: false,
+      message: "Sandbox Z Report finalization is disabled in production.",
+    });
+  }
+
+  const { sessionId } = req.params;
+  const { snapshot } = req.body ?? {};
+
+  if (!/^[a-f0-9]{64}$/.test(sessionId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid register session ID.",
+    });
+  }
+
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    Array.isArray(snapshot) ||
+    !Array.isArray(snapshot.transactions)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Z Report snapshot.",
+    });
+  }
+
+  // Ignore display-only identifiers when calculating retry identity.
+  const canonicalSnapshot = {
+    ...snapshot,
+  };
+
+  delete canonicalSnapshot.id;
+  delete canonicalSnapshot.generatedAt;
+
+  const snapshotHash = createHash("sha256")
+    .update(JSON.stringify(canonicalSnapshot))
+    .digest("hex");
+
+  try {
+    const result = await prisma.$transaction(
+      async (tx) => {
+        // Coordinate sale recording with Z Report finalization.
+        await tx.$queryRaw`
+  SELECT pg_advisory_xact_lock(
+    hashtext(${storeId}),
+    hashtext(${registerId})
+  )
+`;
+
+        // Verify that this register has an active PostgreSQL session.
+        const activeSession = await tx.registerSession.findFirst({
+          where: {
+            storeId,
+            registerId,
+            status: "OPEN",
+          },
+          orderBy: {
+            openedAt: "desc",
+          },
+        });
+
+        if (!activeSession) {
+          throw new Error("REGISTER_SESSION_NOT_OPEN");
+        }
+
+        // A financial sale must belong to an open register session.
+        if (activeSession.closedAt !== null) {
+          throw new Error("REGISTER_SESSION_NOT_OPEN");
+        }
+        // Serialize finalization and cooperating sale writers
+        // for the same store/register.
+        const sessionReference = await tx.registerSession.findUnique({
+          where: { id: sessionId },
+          select: {
+            storeId: true,
+            registerId: true,
+          },
+        });
+
+        if (!sessionReference) {
+          throw new Error("SESSION_NOT_FOUND");
+        }
+
+        await tx.$queryRaw`
+  SELECT pg_advisory_xact_lock(
+    hashtext(${sessionReference.storeId}),
+    hashtext(${sessionReference.registerId})
+  )
+`;
+
+        const session = await tx.registerSession.findUnique({
+          where: { id: sessionId },
+          include: { zReport: true },
+        });
+
+        if (session.zReport) {
+          if (session.zReport.snapshotHash !== snapshotHash) {
+            throw new Error("FINALIZATION_CONFLICT");
+          }
+
+          return {
+            alreadyFinalized: true,
+            report: session.zReport,
+          };
+        }
+
+        if (session.status !== "OPEN") {
+          throw new Error("SESSION_NOT_OPEN");
+        }
+
+        const openingTime = session.openedAt.getTime();
+        const closingTime = new Date(snapshot.closedAt).getTime();
+
+        if (
+          snapshot.storeId !== session.storeId ||
+          snapshot.registerId !== session.registerId ||
+          new Date(snapshot.openedAt).getTime() !== openingTime ||
+          Number(snapshot.openingFloat) !== Number(session.openingFloat) ||
+          !Number.isFinite(closingTime) ||
+          closingTime < openingTime ||
+          closingTime > Date.now()
+        ) {
+          throw new Error("SESSION_MISMATCH");
+        }
+
+        const transactions = snapshot.transactions;
+
+        if (
+          transactions.length === 0 ||
+          transactions.length > 10000 ||
+          snapshot.transactionCount !== transactions.length
+        ) {
+          throw new Error("INVALID_TRANSACTIONS");
+        }
+
+        const ids = transactions.map((transaction) => transaction.id);
+
+        if (
+          ids.some((id) => typeof id !== "string" || !id.trim()) ||
+          new Set(ids).size !== ids.length
+        ) {
+          throw new Error("DUPLICATE_TRANSACTIONS");
+        }
+
+        const validMoney = (value, signed = false) => {
+          if (
+            (typeof value !== "number" && typeof value !== "string") ||
+            !/^-?\d+(\.\d{1,4})?$/.test(String(value))
+          ) {
+            return false;
+          }
+
+          const amount = Number(value);
+
+          return (
+            Number.isFinite(amount) &&
+            Math.abs(amount) <= 9999999999.99 &&
+            (signed || amount >= 0)
+          );
+        };
+
+        const cents = (value) => Math.round(Number(value) * 100);
+
+        for (const transaction of transactions) {
+          const time = new Date(transaction.date).getTime();
+
+          if (
+            transaction.storeId !== session.storeId ||
+            transaction.registerId !== session.registerId ||
+            !Number.isFinite(time) ||
+            time < openingTime ||
+            time > closingTime ||
+            !validMoney(transaction.subtotal, true) ||
+            !validMoney(transaction.tax, true) ||
+            !validMoney(transaction.deposits, true) ||
+            !validMoney(transaction.total, true) ||
+            !validMoney(transaction.cashRounding ?? 0, true)
+          ) {
+            throw new Error("INVALID_TRANSACTIONS");
+          }
+        }
+
+        const sumRounded = (field) =>
+          cents(
+            transactions.reduce(
+              (sum, transaction) => sum + Number(transaction[field]),
+              0,
+            ),
+          );
+
+        if (
+          !validMoney(snapshot.grossSales, true) ||
+          !validMoney(snapshot.hstCollected, true) ||
+          !validMoney(snapshot.bottleDeposits, true) ||
+          cents(snapshot.grossSales) !== sumRounded("subtotal") ||
+          cents(snapshot.hstCollected) !== sumRounded("tax") ||
+          cents(snapshot.bottleDeposits) !== sumRounded("deposits")
+        ) {
+          throw new Error("FINANCIAL_MISMATCH");
+        }
+
+        // Retrieve all completed PostgreSQL sales within the session.
+        const databaseSales = await tx.sale.findMany({
+          where: {
+            storeId: session.storeId,
+            registerId: session.registerId,
+            status: "COMPLETED",
+            completedAt: {
+              gte: session.openedAt,
+              lte: new Date(snapshot.closedAt),
+            },
+          },
+          include: {
+            items: true,
+            payments: true,
+          },
+        });
+
+        const snapshotById = new Map(
+          transactions.map((transaction) => [transaction.id, transaction]),
+        );
+
+        const normalizePayments = (payments) =>
+          payments
+            .map((payment) => ({
+              id: payment.id,
+              method: payment.method,
+              applied: cents(payment.amountApplied),
+              tendered: cents(payment.amountTendered),
+              change: cents(payment.changeGiven ?? 0),
+              surcharge: cents(payment.surchargeAmount ?? 0),
+              rounding: cents(payment.cashRounding ?? 0),
+            }))
+            .sort((a, b) => a.id.localeCompare(b.id));
+
+        for (const sale of databaseSales) {
+          const transaction = snapshotById.get(sale.id);
+
+          if (!transaction) {
+            throw new Error("DATABASE_SALE_MISSING");
+          }
+
+          if (
+            cents(transaction.subtotal) !== cents(sale.subtotal) ||
+            cents(transaction.tax) !== cents(sale.tax) ||
+            cents(transaction.deposits) !== cents(sale.deposits) ||
+            cents(transaction.total) !== cents(sale.total)
+          ) {
+            throw new Error("DATABASE_SALE_MISMATCH");
+          }
+
+          const snapshotItems = (transaction.items || [])
+            .map((item) => ({
+              productId: item.databaseId || item.id,
+              quantity: Number(item.qty),
+              price: cents(item.price),
+            }))
+            .sort((a, b) => a.productId.localeCompare(b.productId));
+
+          const databaseItems = sale.items
+            .map((item) => ({
+              productId: item.productId,
+              quantity: item.quantity,
+              price: cents(item.unitPrice),
+            }))
+            .sort((a, b) => a.productId.localeCompare(b.productId));
+
+          if (
+            JSON.stringify(snapshotItems) !== JSON.stringify(databaseItems) ||
+            JSON.stringify(normalizePayments(transaction.payments || [])) !==
+              JSON.stringify(normalizePayments(sale.payments))
+          ) {
+            throw new Error("DATABASE_SALE_MISMATCH");
+          }
+        }
+
+        // Recalculate tender totals, including legacy payment fallback.
+        const tenders = {
+          Cash: 0,
+          Debit: 0,
+          Credit: 0,
+          "Gift Card": 0,
+        };
+
+        let creditSurcharges = 0;
+        let mixedTenderCount = 0;
+        let positiveRounding = 0;
+        let negativeRounding = 0;
+        let lottoPayouts = 0;
+        let scratchPayouts = 0;
+
+        for (const transaction of transactions) {
+          const payments =
+            Array.isArray(transaction.payments) && transaction.payments.length
+              ? transaction.payments
+              : transaction.paymentMethod
+                ? [
+                    {
+                      method: transaction.paymentMethod,
+                      amountApplied:
+                        transaction.baseTotal ??
+                        transaction.unroundedTotal ??
+                        transaction.total,
+                      surchargeAmount: transaction.creditSurcharge ?? 0,
+                    },
+                  ]
+                : [];
+
+          const methods = new Set();
+
+          for (const payment of payments) {
+            if (
+              !Object.hasOwn(tenders, payment.method) ||
+              !validMoney(payment.amountApplied) ||
+              !validMoney(payment.surchargeAmount ?? 0)
+            ) {
+              throw new Error("TENDER_MISMATCH");
+            }
+
+            tenders[payment.method] += cents(payment.amountApplied);
+
+            if (payment.method === "Credit") {
+              creditSurcharges += cents(payment.surchargeAmount ?? 0);
+            }
+
+            methods.add(payment.method);
+          }
+
+          if (methods.size > 1) mixedTenderCount++;
+
+          const rounding = Number(transaction.cashRounding ?? 0);
+
+          if (rounding >= 0) {
+            positiveRounding += rounding;
+          } else {
+            negativeRounding += rounding;
+          }
+
+          for (const item of transaction.items || []) {
+            const amount = Number(item.price ?? 0) * Number(item.qty ?? 0);
+
+            if (!Number.isFinite(amount)) {
+              throw new Error("INVALID_TRANSACTIONS");
+            }
+
+            if (item.type === "lotto-pay") lottoPayouts += amount;
+            if (item.type === "scratch-pay") scratchPayouts += amount;
+          }
+        }
+
+        const checks = [
+          ["cashSales", tenders.Cash],
+          ["debitSales", tenders.Debit],
+          ["creditAppliedSales", tenders.Credit],
+          ["giftCardSales", tenders["Gift Card"]],
+          ["creditSurcharges", creditSurcharges],
+          ["creditSales", tenders.Credit + creditSurcharges],
+          ["positiveCashRounding", cents(positiveRounding)],
+          ["negativeCashRounding", cents(negativeRounding)],
+          ["netCashRounding", cents(positiveRounding + negativeRounding)],
+          ["lottoPayouts", cents(lottoPayouts)],
+          ["scratchPayouts", cents(scratchPayouts)],
+        ];
+
+        for (const [field, expected] of checks) {
+          if (
+            !validMoney(snapshot[field], true) ||
+            cents(snapshot[field]) !== expected
+          ) {
+            throw new Error("TENDER_MISMATCH");
+          }
+        }
+
+        if (snapshot.mixedTenderTransactionCount !== mixedTenderCount) {
+          throw new Error("TENDER_MISMATCH");
+        }
+
+        const expectedCash =
+          cents(session.openingFloat) +
+          tenders.Cash +
+          cents(positiveRounding + negativeRounding) +
+          cents(lottoPayouts) +
+          cents(scratchPayouts);
+
+        if (!validMoney(snapshot.countedDrawerCash)) {
+          throw new Error("CASH_MISMATCH");
+        }
+
+        if (
+          cents(snapshot.expectedDrawerCash) !== expectedCash ||
+          cents(snapshot.variance) !==
+            cents(snapshot.countedDrawerCash) - expectedCash
+        ) {
+          throw new Error("CASH_MISMATCH");
+        }
+
+        // Legacy records are explicitly identified in the saved snapshot.
+        const databaseIds = new Set(databaseSales.map((sale) => sale.id));
+
+        const verifiedSnapshot = {
+          ...snapshot,
+          transactions: transactions.map((transaction) => ({
+            ...transaction,
+            source: databaseIds.has(transaction.id)
+              ? "postgresql"
+              : "legacy-local",
+          })),
+          legacyTransactionCount: transactions.filter(
+            (transaction) => !databaseIds.has(transaction.id),
+          ).length,
+          postgresTransactionCount: databaseSales.length,
+        };
+
+        const report = await tx.zReport.create({
+          data: {
+            id: `Z-${sessionId}`,
+            sessionId,
+            storeId: session.storeId,
+            registerId: session.registerId,
+            openedAt: session.openedAt,
+            closedAt: new Date(snapshot.closedAt),
+            transactionCount: transactions.length,
+            snapshot: verifiedSnapshot,
+            snapshotHash,
+          },
+        });
+
+        await tx.registerSession.update({
+          where: { id: sessionId },
+          data: {
+            status: "CLOSED",
+            closedAt: new Date(snapshot.closedAt),
+          },
+        });
+
+        return {
+          alreadyFinalized: false,
+          report,
+        };
+      },
+      {
+        isolationLevel: "Serializable",
+        maxWait: 10000,
+        timeout: 30000,
+      },
+    );
+
+    return res.status(result.alreadyFinalized ? 200 : 201).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    const conflicts = new Set([
+      "FINALIZATION_CONFLICT",
+      "SESSION_NOT_OPEN",
+      "SESSION_MISMATCH",
+      "INVALID_TRANSACTIONS",
+      "DUPLICATE_TRANSACTIONS",
+      "FINANCIAL_MISMATCH",
+      "DATABASE_SALE_MISSING",
+      "DATABASE_SALE_MISMATCH",
+      "TENDER_MISMATCH",
+      "CASH_MISMATCH",
+    ]);
+
+    if (error.message === "SESSION_NOT_FOUND") {
+      return res.status(404).json({
+        success: false,
+        message: "Register session not found.",
+      });
+    }
+
+    if (
+      conflicts.has(error.message) ||
+      error.code === "P2002" ||
+      error.code === "P2034"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Z Report finalization failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to finalize Z Report.",
+    });
+  }
+});
+
+// Existing routes continue below.
 
 // GET COMPLETED SALES FROM POSTGRESQL
 // Read-only paginated retrieval.

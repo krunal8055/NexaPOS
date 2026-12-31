@@ -166,3 +166,72 @@ export async function getSaleStatus(saleId) {
 
   return result;
 }
+
+// Retrieve a PostgreSQL register session.
+export async function getRegisterSession(sessionId) {
+  const response = await fetch(
+    `${API_BASE_URL}/api/register-sessions/${encodeURIComponent(sessionId)}`,
+  );
+
+  const result = await response.json();
+
+  if (!response.ok || !result.success) {
+    throw new Error(result.message || "Unable to retrieve register session.");
+  }
+
+  return result.session;
+}
+
+// Finalize a Z Report in PostgreSQL.
+export async function finalizeRegisterSession(sessionId, snapshot) {
+  const response = await fetch(
+    `${API_BASE_URL}/api/register-sessions/${encodeURIComponent(sessionId)}/finalize`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ snapshot }),
+    },
+  );
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok || !result.success || !result.report) {
+    throw new Error(result.message || "Unable to finalize Z Report.");
+  }
+
+  return result;
+}
+
+// Create or recover a PostgreSQL register session.
+// Repeating the same request returns the existing session.
+export async function createRegisterSession({
+  storeId,
+  registerId,
+  openedAt,
+  openingFloat,
+}) {
+  const response = await fetch(`${API_BASE_URL}/api/register-sessions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      storeId,
+      registerId,
+      openedAt,
+      openingFloat,
+    }),
+  });
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok || !result.success || !result.session?.id) {
+    throw new Error(
+      result.message || "Unable to create PostgreSQL register session.",
+    );
+  }
+
+  return result.session;
+}

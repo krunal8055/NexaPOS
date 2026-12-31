@@ -239,3 +239,55 @@ model ReceiptCounter {
 
   @@unique([storeId, registerId])
 }
+
+// One opening-to-closing period for a store register.
+model RegisterSession {
+  id String @id @default(cuid())
+
+  storeId String
+  registerId String
+
+  openedAt DateTime
+  closedAt DateTime?
+
+  status String @default("OPEN")
+
+  openingFloat Decimal @db.Decimal(12, 2)
+
+  zReport ZReport?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([storeId, registerId, status])
+  @@index([openedAt])
+}
+
+// Durable finalized Z Report.
+// One register session can have only one Z Report.
+model ZReport {
+  id String @id @default(cuid())
+
+  sessionId String @unique
+
+  session RegisterSession @relation(fields: [sessionId], references: [id])
+
+  storeId String
+  registerId String
+
+  openedAt DateTime
+  closedAt DateTime
+
+  transactionCount Int
+
+  // Complete finalized financial and transaction snapshot.
+  snapshot Json
+
+  // Fingerprint used to verify retry consistency.
+  snapshotHash String
+
+  createdAt DateTime @default(now())
+
+  @@index([storeId, registerId])
+  @@index([closedAt])
+}

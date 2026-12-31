@@ -34,6 +34,9 @@ import {
   createSale,
   buildSalePayload,
   getSales,
+  getRegisterSession,
+  finalizeRegisterSession,
+  createRegisterSession,
 } from "./services/salesService";
 import { categories } from "./data/categories";
 import { lotteryActions } from "./data/lotteryActions";
@@ -876,6 +879,8 @@ export default function App() {
           body: JSON.stringify({
             saleId: snapshot.saleId,
             items: snapshot.items,
+            storeId: snapshot.storeId,
+            registerId: snapshot.registerId,
           }),
         },
       );
@@ -1153,42 +1158,47 @@ export default function App() {
   const [databaseSales, setDatabaseSales] = useState([]);
   const [databaseSalesError, setDatabaseSalesError] = useState("");
   const [databaseSalesLoading, setDatabaseSalesLoading] = useState(true);
+  const [zFinalizing, setZFinalizing] = useState(false);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Prevent overlapping Z Report finalization attempts.
+  const zFinalizingRef = useRef(false);
 
-    const loadDatabaseSales = async () => {
-      setDatabaseSalesLoading(true);
+  // Load PostgreSQL sales for reporting.
+  // Can be called again before Z Report finalization.
+  const refreshDatabaseSales = async () => {
+    setDatabaseSalesLoading(true);
+    setDatabaseSalesError("");
 
-      try {
-        setDatabaseSalesError("");
+    try {
+      const sales = await getSales();
 
-        const sales = await getSales();
-
-        if (!cancelled) {
-          setDatabaseSales(Array.isArray(sales) ? sales : []);
-        }
-      } catch (error) {
-        console.error("Failed to load database sales for reports:", error);
-
-        if (!cancelled) {
-          setDatabaseSalesError(
-            "Unable to load PostgreSQL sales for reporting.",
-          );
-        }
-      } finally {
-        if (!cancelled) {
-          setDatabaseSalesLoading(false);
-        }
+      if (!Array.isArray(sales)) {
+        throw new Error("Invalid PostgreSQL sales response.");
       }
-    };
 
-    loadDatabaseSales();
+      setDatabaseSales(sales);
 
-    return () => {
-      cancelled = true;
-    };
+      return sales;
+    } catch (error) {
+      console.error("Failed to refresh PostgreSQL sales:", error);
+
+      setDatabaseSalesError(
+        "Unable to refresh PostgreSQL sales for reporting.",
+      );
+
+      throw error;
+    } finally {
+      setDatabaseSalesLoading(false);
+    }
+  };
+
+  // Initial load when NexaPOS starts.
+  useEffect(() => {
+    refreshDatabaseSales().catch(() => {
+      // Error is already recorded in databaseSalesError.
+    });
   }, []);
+
   const [zReports, setZReports] = useState(() => {
     const saved = localStorage.getItem("nexapos-z-reports");
     return saved ? JSON.parse(saved) : [];
@@ -1324,7 +1334,7 @@ export default function App() {
 
   // Read-only X Report dataset.
   // Preserve local transactions and add PostgreSQL-only sales.
-  const xReportTransactions = useMemo(() => {
+  const buildReportTransactions = (sales) => {
     const transactionMap = new Map();
 
     // Sale IDs already included in finalized Z Reports.
@@ -1366,7 +1376,7 @@ export default function App() {
 
     // Include PostgreSQL sales not already local or archived.
     // Include PostgreSQL sales for the active register session only.
-    for (const sale of databaseSales) {
+    for (const sale of sales) {
       const saleDate = new Date(sale.completedAt || sale.createdAt);
       const openingDate = registerOpenedAt ? new Date(registerOpenedAt) : null;
 
@@ -1447,14 +1457,10 @@ export default function App() {
     }
 
     return [...transactionMap.values()];
-  }, [
-    transactions,
-    databaseSales,
-    zReports,
-    registerOpenedAt,
-    activeStore.id,
-    activeRegister.id,
-  ]);
+  };
+
+  // X Report uses the currently loaded PostgreSQL sales.
+  const xReportTransactions = buildReportTransactions(databaseSales);
 
   // X Report totals from deduplicated current-session transactions.
   // Z Report calculations remain unchanged.
@@ -1980,6 +1986,8 @@ export default function App() {
             body: JSON.stringify({
               saleId: pendingCheckout.current.saleId,
               items: pendingCheckout.current.items,
+              storeId: pendingCheckout.current.storeId,
+              registerId: pendingCheckout.current.registerId,
             }),
           },
         );
@@ -2408,16 +2416,669 @@ export default function App() {
     setScreen("control");
   };
 
-  const finalizeClosingDay = () => {
-    // Prevent finalization with incomplete PostgreSQL sales data.
-    if (databaseSalesLoading || databaseSalesError) {
-      alert(
-        databaseSalesLoading
-          ? "PostgreSQL sales are still loading. Please try again."
-          : "Unable to verify PostgreSQL sales. Z Report finalization is blocked.",
-      );
+  const finalizeClosingDay = async () => {
+    if (zFinalizingRef.current || zFinalizing) {
       return;
     }
+
+    if (databaseSalesLoading) {
+      alert("PostgreSQL sales are still loading. Please try again.");
+      return;
+    }
+
+    zFinalizingRef.current = true;
+    setZFinalizing(true);
+
+    // Existing read-only preflight try/catch continues below.
+
+    // TEMPORARY: Read-only PostgreSQL preflight.
+    try {
+      const freshSales = await refreshDatabaseSales();
+
+      // Build the Z Report transaction snapshot from freshly retrieved sales.
+      const zReportTransactions = buildReportTransactions(freshSales);
+
+      // Read-only financial snapshot from freshly retrieved transactions.
+      const zGrossSales = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.subtotal || 0),
+          0,
+        ),
+      );
+
+      const zTax = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.tax || 0),
+          0,
+        ),
+      );
+
+      const zDeposits = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.deposits || 0),
+          0,
+        ),
+      );
+
+      const zTransactionCount = zReportTransactions.length;
+
+      const zTotalCollected = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.total || 0),
+          0,
+        ),
+      );
+
+      console.log("Z REPORT FINANCIAL SNAPSHOT", {
+        grossSales: zGrossSales,
+        hstCollected: zTax,
+        bottleDeposits: zDeposits,
+        transactionCount: zTransactionCount,
+        totalCollected: zTotalCollected,
+      });
+
+      // Read-only tender reconciliation from the fresh Z Report snapshot.
+      const getZReportTenderTotal = (method) =>
+        roundMoney(
+          zReportTransactions.reduce((sum, transaction) => {
+            const payments = getTransactionPaymentLines(transaction);
+
+            return (
+              sum +
+              payments
+                .filter((payment) => payment.method === method)
+                .reduce(
+                  (paymentSum, payment) =>
+                    paymentSum + Number(payment.amountApplied || 0),
+                  0,
+                )
+            );
+          }, 0),
+        );
+
+      const zCashSales = getZReportTenderTotal("Cash");
+      const zDebitSales = getZReportTenderTotal("Debit");
+      const zGiftCardSales = getZReportTenderTotal("Gift Card");
+      const zCreditAppliedSales = getZReportTenderTotal("Credit");
+
+      const zCreditSurcharges = roundMoney(
+        zReportTransactions.reduce((sum, transaction) => {
+          const payments = getTransactionPaymentLines(transaction);
+
+          return (
+            sum +
+            payments
+              .filter((payment) => payment.method === "Credit")
+              .reduce(
+                (paymentSum, payment) =>
+                  paymentSum + Number(payment.surchargeAmount || 0),
+                0,
+              )
+          );
+        }, 0),
+      );
+
+      const zCreditSales = roundMoney(zCreditAppliedSales + zCreditSurcharges);
+
+      const zMixedTenderCount = zReportTransactions.filter((transaction) => {
+        const methods = [
+          ...new Set(
+            getTransactionPaymentLines(transaction)
+              .map((payment) => payment.method)
+              .filter(Boolean),
+          ),
+        ];
+
+        return methods.length > 1;
+      }).length;
+
+      const zCashRounding = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.cashRounding || 0),
+          0,
+        ),
+      );
+
+      console.log("Z REPORT TENDER SNAPSHOT", {
+        cashSales: zCashSales,
+        debitSales: zDebitSales,
+        giftCardSales: zGiftCardSales,
+        creditAppliedSales: zCreditAppliedSales,
+        creditSurcharges: zCreditSurcharges,
+        creditSales: zCreditSales,
+        mixedTenderTransactions: zMixedTenderCount,
+        cashRounding: zCashRounding,
+      });
+
+      // Read-only Z Report cash reconciliation.
+      const zLottoPayouts = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) =>
+            sum +
+            (transaction.items || [])
+              .filter((item) => item.type === "lotto-pay")
+              .reduce(
+                (itemSum, item) =>
+                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                0,
+              ),
+          0,
+        ),
+      );
+
+      const zScratchPayouts = roundMoney(
+        zReportTransactions.reduce(
+          (sum, transaction) =>
+            sum +
+            (transaction.items || [])
+              .filter((item) => item.type === "scratch-pay")
+              .reduce(
+                (itemSum, item) =>
+                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                0,
+              ),
+          0,
+        ),
+      );
+
+      const zExpectedCash = roundMoney(
+        Number(openingAmount || 0) +
+          zCashSales +
+          zCashRounding +
+          zLottoPayouts +
+          zScratchPayouts,
+      );
+
+      const zCashVariance = roundMoney(countedClosingCash - zExpectedCash);
+
+      console.log("Z REPORT CASH RECONCILIATION", {
+        openingFloat: Number(openingAmount || 0),
+        cashSales: zCashSales,
+        cashRounding: zCashRounding,
+        lottoPayouts: zLottoPayouts,
+        scratchPayouts: zScratchPayouts,
+        expectedDrawerCash: zExpectedCash,
+        countedDrawerCash: countedClosingCash,
+        variance: zCashVariance,
+      });
+
+      // TEMPORARY: Build a read-only Z Report preview.
+      // No report is saved and no transactions are cleared.
+      const zReportPreview = {
+        id: `Z-PREVIEW-${Date.now()}`,
+        generatedAt: new Date().toISOString(),
+
+        businessDate: new Date().toLocaleDateString("en-CA"),
+        closedAt: new Date().toISOString(),
+        cashier: "Alex",
+
+        openedAt: registerOpenedAt,
+        storeId: activeStore.id,
+        store: activeStore.name,
+        registerId: activeRegister.id,
+        register: activeRegister.name,
+
+        openingFloat: Number(openingAmount || 0),
+
+        grossSales: zGrossSales,
+        hstCollected: zTax,
+        bottleDeposits: zDeposits,
+
+        transactionCount: zTransactionCount,
+
+        cashSales: zCashSales,
+        debitSales: zDebitSales,
+
+        creditAppliedSales: zCreditAppliedSales,
+        creditSales: zCreditSales,
+        creditSurcharges: zCreditSurcharges,
+
+        giftCardSales: zGiftCardSales,
+        mixedTenderTransactionCount: zMixedTenderCount,
+
+        netCashRounding: zCashRounding,
+
+        positiveCashRounding: roundMoney(
+          zReportTransactions.reduce(
+            (sum, transaction) =>
+              sum + Math.max(0, Number(transaction.cashRounding || 0)),
+            0,
+          ),
+        ),
+
+        negativeCashRounding: roundMoney(
+          zReportTransactions.reduce(
+            (sum, transaction) =>
+              sum + Math.min(0, Number(transaction.cashRounding || 0)),
+            0,
+          ),
+        ),
+
+        lottoSales: roundMoney(
+          zReportTransactions.reduce(
+            (sum, transaction) =>
+              sum +
+              (transaction.items || [])
+                .filter((item) => item.type === "lotto")
+                .reduce(
+                  (itemSum, item) =>
+                    itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                  0,
+                ),
+            0,
+          ),
+        ),
+
+        scratchSales: roundMoney(
+          zReportTransactions.reduce(
+            (sum, transaction) =>
+              sum +
+              (transaction.items || [])
+                .filter((item) => item.type === "scratch")
+                .reduce(
+                  (itemSum, item) =>
+                    itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                  0,
+                ),
+            0,
+          ),
+        ),
+
+        lottoPayouts: zLottoPayouts,
+        scratchPayouts: zScratchPayouts,
+
+        expectedDrawerCash: zExpectedCash,
+        countedDrawerCash: countedClosingCash,
+        variance: zCashVariance,
+
+        denominations: {
+          ...closingDraft.denominations,
+        },
+
+        closingNotes: closingDraft.notes || "",
+
+        transactions: zReportTransactions.map((transaction) => ({
+          ...transaction,
+        })),
+      };
+      // Resolve the active PostgreSQL register session.
+      const sessionId = localStorage.getItem("nexapos-register-session-id");
+
+      if (!sessionId) {
+        throw new Error("No PostgreSQL register session is linked.");
+      }
+
+      const session = await getRegisterSession(sessionId);
+
+      if (
+        session.status !== "OPEN" ||
+        session.zReport !== null ||
+        session.storeId !== activeStore.id ||
+        session.registerId !== activeRegister.id ||
+        session.openedAt !== registerOpenedAt ||
+        Number(session.openingFloat) !== Number(openingAmount)
+      ) {
+        throw new Error(
+          "PostgreSQL register session does not match the active register.",
+        );
+      }
+
+      // Validate the Z Report preview against PostgreSQL.
+      const zValidationResponse = await fetch(
+        `http://localhost:3001/api/register-sessions/${encodeURIComponent(sessionId)}/validate-zreport`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            snapshot: zReportPreview,
+          }),
+        },
+      );
+
+      const zValidationResult = await zValidationResponse
+        .json()
+        .catch(() => ({}));
+
+      console.log("Z REPORT BACKEND VALIDATION", {
+        httpStatus: zValidationResponse.status,
+        ...zValidationResult,
+      });
+
+      if (!zValidationResponse.ok || !zValidationResult.valid) {
+        throw new Error(
+          zValidationResult.message || "Z Report backend validation failed.",
+        );
+      }
+
+      console.log("Z REPORT PREVIEW", {
+        reportId: zReportPreview.id,
+        transactionCount: zReportPreview.transactionCount,
+        grossSales: zReportPreview.grossSales,
+        hstCollected: zReportPreview.hstCollected,
+        bottleDeposits: zReportPreview.bottleDeposits,
+        cashSales: zReportPreview.cashSales,
+        expectedDrawerCash: zReportPreview.expectedDrawerCash,
+        countedDrawerCash: zReportPreview.countedDrawerCash,
+        variance: zReportPreview.variance,
+        archivedSaleIds: zReportPreview.transactions.map(
+          (transaction) => transaction.id,
+        ),
+      });
+
+      // TEMPORARY: Validate the complete Z Report preview.
+      const requiredZReportFields = [
+        "id",
+        "generatedAt",
+        "businessDate",
+        "openedAt",
+        "closedAt",
+        "storeId",
+        "registerId",
+        "cashier",
+        "openingFloat",
+        "grossSales",
+        "hstCollected",
+        "bottleDeposits",
+        "transactionCount",
+        "cashSales",
+        "debitSales",
+        "creditAppliedSales",
+        "creditSales",
+        "creditSurcharges",
+        "giftCardSales",
+        "mixedTenderTransactionCount",
+        "positiveCashRounding",
+        "negativeCashRounding",
+        "netCashRounding",
+        "lottoSales",
+        "lottoPayouts",
+        "scratchSales",
+        "scratchPayouts",
+        "expectedDrawerCash",
+        "countedDrawerCash",
+        "variance",
+        "denominations",
+        "closingNotes",
+        "transactions",
+      ];
+
+      const missingZReportFields = requiredZReportFields.filter(
+        (field) => !(field in zReportPreview),
+      );
+
+      const previewSaleIds = zReportPreview.transactions.map(
+        (transaction) => transaction.id,
+      );
+
+      const hasDuplicateSales =
+        new Set(previewSaleIds).size !== previewSaleIds.length;
+
+      console.log("Z REPORT PREVIEW VALIDATION", {
+        missingFields: missingZReportFields,
+        duplicateSales: hasDuplicateSales,
+        transactionCountMatches:
+          zReportPreview.transactionCount ===
+          zReportPreview.transactions.length,
+        expectedDrawerMatches:
+          Math.abs(zReportPreview.expectedDrawerCash - zExpectedCash) < 0.001,
+        varianceMatches:
+          Math.abs(
+            zReportPreview.variance -
+              (zReportPreview.countedDrawerCash -
+                zReportPreview.expectedDrawerCash),
+          ) < 0.001,
+      });
+
+      // TEMPORARY: Check whether preview sales already exist in archived Z Reports.
+      const archivedZSaleIds = new Set(
+        zReports.flatMap((report) =>
+          (report.transactions || [])
+            .map((transaction) => transaction.id)
+            .filter(Boolean),
+        ),
+      );
+
+      const alreadyArchivedSaleIds = zReportPreview.transactions
+        .map((transaction) => transaction.id)
+        .filter((saleId) => archivedZSaleIds.has(saleId));
+
+      console.log("Z REPORT ARCHIVE SAFETY CHECK", {
+        previewTransactionCount: zReportPreview.transactions.length,
+        archivedSaleCount: archivedZSaleIds.size,
+        alreadyArchivedCount: alreadyArchivedSaleIds.length,
+        alreadyArchivedSaleIds,
+      });
+
+      // TEMPORARY: Compare original local transactions with the
+      // verified active-register Z Report snapshot.
+      const zReportIds = new Set(
+        zReportTransactions.map((transaction) => transaction.id),
+      );
+
+      const excludedLocalTransactions = transactions.filter(
+        (transaction) => !zReportIds.has(transaction.id),
+      );
+
+      const excludedLocalCash = roundMoney(
+        excludedLocalTransactions.reduce((sum, transaction) => {
+          const payments = getTransactionPaymentLines(transaction);
+
+          return (
+            sum +
+            payments
+              .filter((payment) => payment.method === "Cash")
+              .reduce(
+                (paymentSum, payment) =>
+                  paymentSum + Number(payment.amountApplied || 0),
+                0,
+              )
+          );
+        }, 0),
+      );
+
+      console.log("Z REPORT CASH DIFFERENCE CHECK", {
+        originalLocalTransactions: transactions.length,
+        verifiedSessionTransactions: zReportTransactions.length,
+        excludedLocalTransactions: excludedLocalTransactions.length,
+        excludedLocalCash,
+        originalExpectedCash: expectedCash,
+        verifiedExpectedCash: zExpectedCash,
+        difference: roundMoney(expectedCash - zExpectedCash),
+      });
+
+      // TEMPORARY: Reconcile excluded local cash adjustments.
+      const excludedCashRounding = roundMoney(
+        excludedLocalTransactions.reduce(
+          (sum, transaction) => sum + Number(transaction.cashRounding || 0),
+          0,
+        ),
+      );
+
+      const excludedLottoPayouts = roundMoney(
+        excludedLocalTransactions.reduce(
+          (sum, transaction) =>
+            sum +
+            (transaction.items || [])
+              .filter((item) => item.type === "lotto-pay")
+              .reduce(
+                (itemSum, item) =>
+                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                0,
+              ),
+          0,
+        ),
+      );
+
+      const excludedScratchPayouts = roundMoney(
+        excludedLocalTransactions.reduce(
+          (sum, transaction) =>
+            sum +
+            (transaction.items || [])
+              .filter((item) => item.type === "scratch-pay")
+              .reduce(
+                (itemSum, item) =>
+                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
+                0,
+              ),
+          0,
+        ),
+      );
+
+      console.log("Z REPORT EXCLUDED CASH ADJUSTMENTS", {
+        excludedCashRounding,
+        excludedLottoPayouts,
+        excludedScratchPayouts,
+        totalExcludedCashImpact: roundMoney(
+          excludedLocalCash +
+            excludedCashRounding +
+            excludedLottoPayouts +
+            excludedScratchPayouts,
+        ),
+        remainingDifference: roundMoney(
+          expectedCash -
+            zExpectedCash -
+            excludedLocalCash -
+            excludedCashRounding -
+            excludedLottoPayouts -
+            excludedScratchPayouts,
+        ),
+      });
+
+      // TEMPORARY: Classify transactions excluded from the Z Report.
+      const sessionOpeningTime = new Date(registerOpenedAt).getTime();
+
+      const excludedTransactionReasons = excludedLocalTransactions.map(
+        (transaction) => {
+          const transactionTime = new Date(transaction.date).getTime();
+
+          const reasons = [];
+
+          if (transaction.storeId !== activeStore.id) {
+            reasons.push("Different store");
+          }
+
+          if (transaction.registerId !== activeRegister.id) {
+            reasons.push("Different register");
+          }
+
+          if (!Number.isFinite(transactionTime)) {
+            reasons.push("Invalid transaction date");
+          } else if (
+            !Number.isFinite(sessionOpeningTime) ||
+            transactionTime < sessionOpeningTime
+          ) {
+            reasons.push("Before register opening");
+          }
+
+          if (
+            zReports.some((report) =>
+              (report.transactions || []).some(
+                (archivedTransaction) =>
+                  archivedTransaction.id === transaction.id,
+              ),
+            )
+          ) {
+            reasons.push("Already archived");
+          }
+
+          return {
+            receipt: transaction.receiptNumber,
+            date: transaction.date,
+            storeId: transaction.storeId,
+            registerId: transaction.registerId,
+            total: transaction.total,
+            reasons: reasons.join(", ") || "Needs investigation",
+          };
+        },
+      );
+
+      console.table(excludedTransactionReasons);
+
+      console.table(
+        excludedLocalTransactions.map((transaction) => ({
+          receipt: transaction.receiptNumber,
+          date: transaction.date,
+          storeId: transaction.storeId,
+          registerId: transaction.registerId,
+          paymentMethod: transaction.paymentMethod,
+          total: transaction.total,
+        })),
+      );
+
+      const zReportSaleIds = zReportTransactions
+        .map((transaction) => transaction.id)
+        .filter(Boolean);
+
+      const uniqueZReportSaleIds = new Set(zReportSaleIds);
+
+      console.log("Z REPORT SNAPSHOT CHECK", {
+        transactionCount: zReportTransactions.length,
+        uniqueSaleIds: uniqueZReportSaleIds.size,
+        duplicateSaleIds: zReportSaleIds.length - uniqueZReportSaleIds.size,
+
+        totalCollected: roundMoney(
+          zReportTransactions.reduce(
+            (sum, transaction) => sum + Number(transaction.total || 0),
+            0,
+          ),
+        ),
+
+        saleIds: zReportSaleIds,
+      });
+
+      // Inspect completed PostgreSQL sales for this register session.
+      const openingTime = new Date(registerOpenedAt).getTime();
+
+      const activeRegisterSales = freshSales.filter((sale) => {
+        const completedTime = new Date(
+          sale.completedAt || sale.createdAt,
+        ).getTime();
+
+        return (
+          sale.status === "COMPLETED" &&
+          sale.storeId === activeStore.id &&
+          sale.registerId === activeRegister.id &&
+          Number.isFinite(openingTime) &&
+          Number.isFinite(completedTime) &&
+          completedTime >= openingTime
+        );
+      });
+
+      console.log("Z REPORT ACTIVE REGISTER SALES", {
+        totalPostgresSales: freshSales.length,
+        activeRegisterSales: activeRegisterSales.length,
+        saleIds: activeRegisterSales.map((sale) => sale.id),
+      });
+
+      console.log("Z REPORT PREFLIGHT", {
+        postgresSalesRetrieved: freshSales.length,
+        activeStoreId: activeStore.id,
+        activeRegisterId: activeRegister.id,
+        registerOpenedAt,
+      });
+
+      alert(
+        `PostgreSQL refresh succeeded. Retrieved ${freshSales.length} completed sales. Z Report was NOT finalized.`,
+      );
+    } catch (error) {
+      console.error("Z Report preflight failed:", error);
+
+      alert(
+        "Unable to refresh PostgreSQL sales. Z Report finalization was cancelled.",
+      );
+    } finally {
+      zFinalizingRef.current = false;
+      setZFinalizing(false);
+    }
+
+    // TEMPORARY: Stop before creating or archiving the Z Report.
+    return;
+
+    // Existing Z Report creation remains below, unchanged.
+
+    // Existing finalZReport creation remains below, unchanged.
     const finalZReport = {
       id: `Z-${Date.now()}`,
       generatedAt: new Date().toISOString(),
@@ -2678,17 +3339,35 @@ export default function App() {
           <button
             type="button"
             disabled={Number(openingAmount) <= 0}
-            onClick={() => {
+            onClick={async () => {
               const openedAt = new Date().toISOString();
 
-              localStorage.setItem("nexapos-register-open", "true");
-              localStorage.setItem("nexapos-register-opened-at", openedAt);
-              localStorage.setItem("nexapos-opening-amount", openingAmount);
+              try {
+                const session = await createRegisterSession({
+                  storeId: activeStore.id,
+                  registerId: activeRegister.id,
+                  openedAt,
+                  openingFloat: Number(openingAmount),
+                });
 
-              setRegisterOpenedAt(openedAt);
-              setRegisterOpen(true);
-              setDayClosed(false);
-              setScreen("pos");
+                // Persist locally only after PostgreSQL confirms the session.
+                localStorage.setItem("nexapos-register-open", "true");
+                localStorage.setItem("nexapos-register-opened-at", openedAt);
+                localStorage.setItem("nexapos-opening-amount", openingAmount);
+                localStorage.setItem("nexapos-register-session-id", session.id);
+
+                setRegisterOpenedAt(openedAt);
+                setRegisterOpen(true);
+                setDayClosed(false);
+                setScreen("pos");
+              } catch (error) {
+                console.error("Register opening failed:", error);
+
+                alert(
+                  error.message ||
+                    "Unable to open register. PostgreSQL session was not created.",
+                );
+              }
             }}
             className="mt-6 w-full rounded-xl bg-emerald-600 py-5 font-bold text-xl hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -2814,7 +3493,7 @@ export default function App() {
               <div className="text-sm text-emerald-400">EXPECTED DRAWER</div>
 
               <div className="mt-2 text-3xl font-bold text-emerald-300">
-                ${(isZ ? expectedCash : xReportExpectedCash).toFixed(2)}
+                ${expectedCash.toFixed(2)}
               </div>
             </div>
 
@@ -2928,7 +3607,8 @@ export default function App() {
                 disabled={
                   countedClosingCash <= 0 ||
                   databaseSalesLoading ||
-                  Boolean(databaseSalesError)
+                  Boolean(databaseSalesError) ||
+                  zFinalizing
                 }
                 className="mt-5 w-full rounded-xl bg-purple-700 py-5 text-xl font-bold hover:bg-purple-600 disabled:cursor-not-allowed disabled:opacity-35"
               >
