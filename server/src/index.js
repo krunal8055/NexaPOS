@@ -1143,7 +1143,8 @@ app.post("/api/inventory/complete-sale", async (req, res) => {
     const result = await prisma.$transaction(
       async (tx) => {
         // Coordinate inventory processing with sales and Z Report closure.
-        await tx.$queryRaw`
+        // Use executeRaw because pg_advisory_xact_lock returns PostgreSQL void.
+        await tx.$executeRaw`
   SELECT pg_advisory_xact_lock(
     hashtext(${storeId}),
     hashtext(${registerId})
