@@ -791,15 +791,18 @@ export default function App() {
 
     // Sandbox cash only. Other payment methods require separate verification.
     if (
+      !Array.isArray(snapshot.payments) ||
       snapshot.payments.length !== 1 ||
       snapshot.payments[0].method !== "Cash" ||
       !snapshot.cashier ||
       !snapshot.storeId ||
-      !snapshot.registerId
+      !snapshot.registerId ||
+      typeof snapshot.sessionId !== "string" ||
+      !snapshot.sessionId.trim()
     ) {
       setCheckoutError(
-        "Automatic recovery is restricted to new-format sandbox cash sales. " +
-          "Other transactions require manual reconciliation.",
+        "Automatic recovery requires a sandbox cash sale with its original PostgreSQL session ID. " +
+          "Older pending sales require manual reconciliation.",
       );
       return;
     }
@@ -868,6 +871,23 @@ export default function App() {
         );
       }
 
+      // Confirm that the original PostgreSQL session is still open.
+      const recoverySession = await getRegisterSession(snapshot.sessionId);
+
+      if (
+        recoverySession.id !== snapshot.sessionId ||
+        recoverySession.storeId !== snapshot.storeId ||
+        recoverySession.registerId !== snapshot.registerId ||
+        recoverySession.status !== "OPEN" ||
+        recoverySession.closedAt !== null ||
+        recoverySession.zReport !== null
+      ) {
+        throw new Error(
+          "The original PostgreSQL register session is no longer open. " +
+            "Automatic inventory recovery is blocked.",
+        );
+      }
+
       // Retry using the ORIGINAL sale ID and inventory items.
       const response = await fetch(
         "http://localhost:3001/api/inventory/complete-sale",
@@ -881,6 +901,7 @@ export default function App() {
             items: snapshot.items,
             storeId: snapshot.storeId,
             registerId: snapshot.registerId,
+            sessionId: snapshot.sessionId,
           }),
         },
       );
@@ -1939,14 +1960,28 @@ export default function App() {
       }));
 
     if (!pendingCheckout.current) {
+      const checkoutSessionId = localStorage.getItem(
+        "nexapos-register-session-id",
+      );
+
+      if (!checkoutSessionId) {
+        setCheckoutError(
+          "No PostgreSQL register session is linked. Checkout cannot continue.",
+        );
+        checkoutInProgress.current = false;
+        setCheckoutSaving(false);
+        return;
+      }
+
       pendingCheckout.current = {
-        version: 1,
+        version: 2,
         saleId,
         cashier: "Alex",
         storeId: activeStore.id,
         store: activeStore.name,
         registerId: activeRegister.id,
         register: activeRegister.name,
+        sessionId: checkoutSessionId,
         items: inventoryItems.map((item) => ({ ...item })),
         cart: cart.map((item) => ({ ...item })),
         payments: finalPaymentLines.map((line) => ({ ...line })),
@@ -1988,6 +2023,7 @@ export default function App() {
               items: pendingCheckout.current.items,
               storeId: pendingCheckout.current.storeId,
               registerId: pendingCheckout.current.registerId,
+              sessionId: pendingCheckout.current.sessionId,
             }),
           },
         );

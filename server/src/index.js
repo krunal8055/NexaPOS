@@ -1086,7 +1086,7 @@ app.get("/api/inventory/movements", async (req, res) => {
 
 // COMPLETE POS SALE INVENTORY
 app.post("/api/inventory/complete-sale", async (req, res) => {
-  const { saleId, items, storeId, registerId } = req.body ?? {};
+  const { saleId, items, storeId, registerId, sessionId } = req.body ?? {};
 
   if (
     typeof storeId !== "string" ||
@@ -1105,6 +1105,17 @@ app.post("/api/inventory/complete-sale", async (req, res) => {
   if (typeof saleId !== "string" || !/^[A-Za-z0-9_-]{8,100}$/.test(saleId)) {
     return res.status(400).json({
       message: "A valid sale ID is required.",
+    });
+  }
+
+  // Require a valid PostgreSQL register session ID.
+  if (
+    typeof sessionId !== "string" ||
+    !/^[A-Za-z0-9_-]{8,100}$/.test(sessionId)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "A valid PostgreSQL register session ID is required.",
     });
   }
 
@@ -1161,6 +1172,7 @@ app.post("/api/inventory/complete-sale", async (req, res) => {
           // New inventory deductions require an open register session.
           const activeSession = await tx.registerSession.findFirst({
             where: {
+              id: sessionId,
               storeId,
               registerId,
               status: "OPEN",
