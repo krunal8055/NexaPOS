@@ -2829,20 +2829,6 @@ app.post(
 
 // Reject stale Z Report snapshots.
 // Completed sales after the proposed closing time must not be omitted.
-const newerSaleCount = await tx.sale.count({
-  where: {
-    storeId: session.storeId,
-    registerId: session.registerId,
-    status: "COMPLETED",
-    completedAt: {
-      gt: new Date(snapshot.closedAt),
-    },
-  },
-});
-
-if (newerSaleCount > 0) {
-  throw new Error("STALE_ZREPORT_SNAPSHOT");
-}
 
 app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
   if (process.env.NODE_ENV === "production") {
@@ -2889,34 +2875,6 @@ app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
   try {
     const result = await prisma.$transaction(
       async (tx) => {
-        // Coordinate sale recording with Z Report finalization.
-        await tx.$queryRaw`
-  SELECT pg_advisory_xact_lock(
-    hashtext(${storeId}),
-    hashtext(${registerId})
-  )
-`;
-
-        // Verify that this register has an active PostgreSQL session.
-        const activeSession = await tx.registerSession.findFirst({
-          where: {
-            storeId,
-            registerId,
-            status: "OPEN",
-          },
-          orderBy: {
-            openedAt: "desc",
-          },
-        });
-
-        if (!activeSession) {
-          throw new Error("REGISTER_SESSION_NOT_OPEN");
-        }
-
-        // A financial sale must belong to an open register session.
-        if (activeSession.closedAt !== null) {
-          throw new Error("REGISTER_SESSION_NOT_OPEN");
-        }
         // Serialize finalization and cooperating sale writers
         // for the same store/register.
         const sessionReference = await tx.registerSession.findUnique({
@@ -2931,11 +2889,16 @@ app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
           throw new Error("SESSION_NOT_FOUND");
         }
 
+        // Acquire the register lock and return a supported integer result.
+        // The lock remains held until this database transaction finishes.
         await tx.$queryRaw`
-  SELECT pg_advisory_xact_lock(
-    hashtext(${sessionReference.storeId}),
-    hashtext(${sessionReference.registerId})
-  )
+  SELECT 1::int AS acquired
+  FROM (
+    SELECT pg_advisory_xact_lock(
+      hashtext(${sessionReference.storeId}),
+      hashtext(${sessionReference.registerId})
+    )
+  ) AS register_lock
 `;
 
         const session = await tx.registerSession.findUnique({
@@ -3047,6 +3010,21 @@ app.post("/api/register-sessions/:sessionId/finalize", async (req, res) => {
           cents(snapshot.bottleDeposits) !== sumRounded("deposits")
         ) {
           throw new Error("FINANCIAL_MISMATCH");
+        }
+
+        const newerSaleCount = await tx.sale.count({
+          where: {
+            storeId: session.storeId,
+            registerId: session.registerId,
+            status: "COMPLETED",
+            completedAt: {
+              gt: new Date(snapshot.closedAt),
+            },
+          },
+        });
+
+        if (newerSaleCount > 0) {
+          throw new Error("STALE_ZREPORT_SNAPSHOT");
         }
 
         // Retrieve all completed PostgreSQL sales within the session.

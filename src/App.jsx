@@ -2416,6 +2416,257 @@ export default function App() {
     setScreen("control");
   };
 
+  // Retrieve a finalized Z Report from PostgreSQL.
+  // Read-only: does not modify register or transaction records.
+  const recoverFinalizedZReport = async (sessionId) => {
+    const session = await getRegisterSession(sessionId);
+
+    if (!session) {
+      throw new Error("Register session could not be retrieved.");
+    }
+
+    if (session.status === "OPEN" && !session.zReport) {
+      return null;
+    }
+
+    if (session.status !== "CLOSED" || !session.zReport) {
+      throw new Error("Register session and Z Report status are inconsistent.");
+    }
+
+    const report = session.zReport;
+
+    if (
+      report.sessionId !== session.id ||
+      !report.snapshot ||
+      !Array.isArray(report.snapshot.transactions)
+    ) {
+      throw new Error("Invalid finalized Z Report response.");
+    }
+
+    return {
+      ...report.snapshot,
+      id: report.id,
+      sessionId: report.sessionId,
+      databaseBacked: true,
+    };
+  };
+
+  // Recover a PostgreSQL-confirmed Z Report after interrupted local sync.
+  const recoverPendingZReport = async () => {
+    const recoveryKeys = Object.keys(localStorage).filter((key) =>
+      key.startsWith("nexapos-zreport-recovery-"),
+    );
+
+    for (const recoveryKey of recoveryKeys) {
+      const recoveryData = JSON.parse(
+        localStorage.getItem(recoveryKey) || "{}",
+      );
+
+      if (!recoveryData.sessionId) {
+        continue;
+      }
+
+      const confirmedReport = await recoverFinalizedZReport(
+        recoveryData.sessionId,
+      );
+
+      if (!confirmedReport) {
+        continue;
+      }
+
+      synchronizeFinalizedZReport(confirmedReport);
+    }
+  };
+
+  // Recover interrupted PostgreSQL Z Report finalization on startup.
+  useEffect(() => {
+    let cancelled = false;
+
+    const recoverZReportOnStartup = async () => {
+      try {
+        // First recover any existing local synchronization markers.
+        await recoverPendingZReport();
+
+        if (cancelled) return;
+
+        // Check the PostgreSQL session linked to this browser.
+        const sessionId = localStorage.getItem("nexapos-register-session-id");
+
+        if (!sessionId) {
+          return;
+        }
+
+        const session = await getRegisterSession(sessionId);
+
+        if (cancelled) return;
+
+        // The register is still open. Nothing needs recovering.
+        if (session.status === "OPEN" && !session.zReport) {
+          console.log("Z REPORT STARTUP CHECK", {
+            sessionId,
+            status: "OPEN",
+            recoveryNeeded: false,
+          });
+
+          return;
+        }
+
+        // PostgreSQL finalized the session but local synchronization
+        // may have been interrupted.
+        if (session.status === "CLOSED" && session.zReport) {
+          const confirmedReport = await recoverFinalizedZReport(sessionId);
+
+          if (cancelled) return;
+
+          if (!confirmedReport) {
+            throw new Error("Finalized Z Report could not be recovered.");
+          }
+
+          synchronizeFinalizedZReport(confirmedReport);
+
+          console.log("Z REPORT STARTUP RECOVERY", {
+            sessionId,
+            reportId: confirmedReport.id,
+            recovered: true,
+          });
+
+          return;
+        }
+
+        // Do not silently modify inconsistent register state.
+        throw new Error(
+          "PostgreSQL register session is in an inconsistent state.",
+        );
+      } catch (error) {
+        console.error("Z Report startup recovery failed:", error);
+      }
+    };
+
+    recoverZReportOnStartup();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Synchronize a PostgreSQL-confirmed Z Report with local POS state.
+  // Call only after the backend confirms the register session is CLOSED.
+  const synchronizeFinalizedZReport = (confirmedReport) => {
+    if (
+      !confirmedReport?.sessionId ||
+      !Array.isArray(confirmedReport.transactions)
+    ) {
+      throw new Error("Invalid confirmed Z Report.");
+    }
+
+    // Validate the transaction count against the confirmed report.
+    const confirmedTransactionCount = Number(confirmedReport.transactionCount);
+
+    if (
+      !Number.isSafeInteger(confirmedTransactionCount) ||
+      confirmedTransactionCount < 0 ||
+      confirmedReport.transactions.length !== confirmedTransactionCount
+    ) {
+      throw new Error(
+        "Confirmed Z Report transaction count does not match its transaction snapshot. Local synchronization stopped.",
+      );
+    }
+
+    const confirmedTransactionIds = confirmedReport.transactions.map(
+      (transaction) => transaction.id,
+    );
+
+    if (
+      confirmedTransactionIds.some((id) => id == null) ||
+      new Set(confirmedTransactionIds).size !== confirmedTransactionIds.length
+    ) {
+      throw new Error(
+        "Z Report contains missing or duplicate transaction IDs. Local synchronization stopped.",
+      );
+    }
+
+    const finalizedIds = new Set(
+      confirmedReport.transactions.map((transaction) => transaction.id),
+    );
+
+    // Read the latest persisted transactions instead of stale React state.
+    const storedTransactions = JSON.parse(
+      localStorage.getItem("nexapos-transactions") || "[]",
+    );
+
+    if (!Array.isArray(storedTransactions)) {
+      throw new Error("Invalid stored transaction history.");
+    }
+
+    const remainingTransactions = storedTransactions.filter(
+      (transaction) => !finalizedIds.has(transaction.id),
+    );
+
+    // Read the latest archived reports from localStorage.
+    const storedZReports = JSON.parse(
+      localStorage.getItem("nexapos-z-reports") || "[]",
+    );
+
+    if (!Array.isArray(storedZReports)) {
+      throw new Error("Invalid stored Z Report history.");
+    }
+
+    // Replace an existing report for this session instead of duplicating it.
+    const updatedReports = [
+      ...storedZReports.filter(
+        (report) => report.sessionId !== confirmedReport.sessionId,
+      ),
+      confirmedReport,
+    ];
+
+    // Preserve a recovery marker until local synchronization finishes.
+    const recoveryKey = `nexapos-zreport-recovery-${confirmedReport.sessionId}`;
+
+    localStorage.setItem(
+      recoveryKey,
+      JSON.stringify({
+        sessionId: confirmedReport.sessionId,
+        reportId: confirmedReport.id,
+        status: "SYNC_PENDING",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+
+    // Persist local recovery data before clearing active register state.
+    localStorage.setItem("nexapos-z-reports", JSON.stringify(updatedReports));
+
+    localStorage.setItem(
+      "nexapos-transactions",
+      JSON.stringify(remainingTransactions),
+    );
+
+    setZReports(updatedReports);
+    setCurrentZReport(confirmedReport);
+    setTransactions(remainingTransactions);
+
+    // Close the local register only after PostgreSQL confirmation.
+    localStorage.setItem("nexapos-register-open", "false");
+    localStorage.removeItem("nexapos-register-opened-at");
+    localStorage.removeItem("nexapos-register-session-id");
+    localStorage.removeItem("nexapos-opening-amount");
+    localStorage.removeItem("nexapos-closing-draft");
+
+    setRegisterOpen(false);
+    setDayClosed(true);
+    setRegisterOpenedAt(null);
+    setClosingDraft(emptyClosingDraft);
+
+    setCart([]);
+    resetPaymentFlow();
+
+    setClosingAmount("");
+    setOpeningAmount("200.00");
+
+    setScreen("zcomplete");
+    // Local synchronization completed successfully.
+    localStorage.removeItem(recoveryKey);
+  };
+
   const finalizeClosingDay = async () => {
     if (zFinalizingRef.current || zFinalizing) {
       return;
@@ -2900,6 +3151,44 @@ export default function App() {
         reusedSnapshot: Boolean(existingPendingSnapshot),
       });
 
+      // PostgreSQL finalization is prepared but not enabled yet.
+      // The snapshot has already passed backend validation.
+      const submitValidatedZReport = async () => {
+        // Save recovery information BEFORE requesting database finalization.
+        const recoveryKey = `nexapos-zreport-recovery-${sessionId}`;
+
+        localStorage.setItem(
+          recoveryKey,
+          JSON.stringify({
+            sessionId,
+            reportId: zReportPreview.id,
+            status: "FINALIZATION_REQUESTED",
+            createdAt: new Date().toISOString(),
+          }),
+        );
+
+        // Submit the previously validated, stable snapshot.
+        const result = await finalizeRegisterSession(sessionId, zReportPreview);
+
+        const confirmedReport = {
+          ...result.report.snapshot,
+          id: result.report.id,
+          sessionId: result.report.sessionId,
+          databaseBacked: true,
+        };
+
+        if (
+          !confirmedReport.sessionId ||
+          !Array.isArray(confirmedReport.transactions)
+        ) {
+          throw new Error("Invalid PostgreSQL Z Report confirmation.");
+        }
+
+        synchronizeFinalizedZReport(confirmedReport);
+
+        return confirmedReport;
+      };
+
       console.log("Z REPORT PREVIEW", {
         reportId: zReportPreview.id,
         transactionCount: zReportPreview.transactionCount,
@@ -3207,14 +3496,53 @@ export default function App() {
         registerOpenedAt,
       });
 
-      alert(
-        `PostgreSQL refresh succeeded. Retrieved ${freshSales.length} completed sales. Z Report was NOT finalized.`,
-      );
+      // SAFETY SWITCH: Enable only for the controlled finalization test.
+      const ENABLE_Z_FINALIZATION = true;
+
+      if (!ENABLE_Z_FINALIZATION) {
+        console.log("Z REPORT READY FOR FINALIZATION", {
+          sessionId,
+          transactionCount: zReportPreview.transactions.length,
+          expectedDrawerCash: zReportPreview.expectedDrawerCash,
+          countedDrawerCash: zReportPreview.countedDrawerCash,
+          variance: zReportPreview.variance,
+        });
+
+        alert(
+          "Z Report validation passed. Database finalization remains disabled.",
+        );
+
+        return;
+      }
+
+      // FINAL PREFLIGHT: Inspect the exact transactions
+      // selected for PostgreSQL Z Report finalization.
+      console.log("Z REPORT FINAL TRANSACTION CHECK", {
+        sessionId,
+        transactionCount: zReportPreview.transactions.length,
+        transactionIds: zReportPreview.transactions.map(
+          (transaction) => transaction.id,
+        ),
+      });
+
+      // Submit the saved snapshot to PostgreSQL.
+      // Local synchronization runs only after database confirmation.
+      const confirmedReport = await submitValidatedZReport();
+
+      console.log("Z REPORT FINALIZATION CONFIRMED", {
+        sessionId: confirmedReport.sessionId,
+        reportId: confirmedReport.id,
+        transactionCount: confirmedReport.transactions.length,
+      });
     } catch (error) {
-      console.error("Z Report preflight failed:", error);
+      console.error("Z Report finalization or synchronization failed:", error);
 
       alert(
-        "Unable to refresh PostgreSQL sales. Z Report finalization was cancelled.",
+        "Z Report processing could not be completed. " +
+          "PostgreSQL may already have finalized the register. " +
+          "Do not retry finalization until the session status is checked. " +
+          "Details: " +
+          (error.message || "Unknown error"),
       );
     } finally {
       zFinalizingRef.current = false;
@@ -3223,111 +3551,6 @@ export default function App() {
 
     // TEMPORARY: Stop before creating or archiving the Z Report.
     return;
-
-    // Existing Z Report creation remains below, unchanged.
-
-    // Existing finalZReport creation remains below, unchanged.
-    const finalZReport = {
-      id: `Z-${Date.now()}`,
-      generatedAt: new Date().toISOString(),
-      businessDate: new Date().toLocaleDateString("en-CA"),
-
-      openedAt: registerOpenedAt,
-      closedAt: new Date().toISOString(),
-
-      storeId: activeStore.id,
-      store: activeStore.name,
-
-      registerId: activeRegister.id,
-      register: activeRegister.name,
-
-      cashier: "Alex",
-
-      openingFloat: Number(openingAmount || 0),
-
-      grossSales,
-      hstCollected: totalTax,
-      bottleDeposits: totalDeposits,
-
-      transactionCount,
-
-      cashSales,
-
-      positiveCashRounding,
-      negativeCashRounding,
-      netCashRounding,
-
-      debitSales,
-
-      creditAppliedSales,
-      creditSales,
-      creditSurcharges: totalCreditSurcharges,
-
-      giftCardSales,
-
-      mixedTenderTransactionCount,
-
-      lottoSales,
-      lottoPayouts,
-      scratchSales,
-      scratchPayouts,
-
-      expectedDrawerCash: expectedCash,
-      countedDrawerCash: countedClosingCash,
-      variance: closingVariance,
-
-      denominations: {
-        ...closingDraft.denominations,
-      },
-
-      closingNotes: closingDraft.notes || "",
-
-      transactions: transactions.map((transaction) => ({
-        ...transaction,
-      })),
-    };
-
-    const updatedZReports = [...zReports, finalZReport];
-
-    setZReports(updatedZReports);
-
-    localStorage.setItem("nexapos-z-reports", JSON.stringify(updatedZReports));
-
-    setCurrentZReport(finalZReport);
-
-    /*
-    Close the current register and business day.
-  */
-    setRegisterOpen(false);
-    setDayClosed(true);
-
-    localStorage.setItem("nexapos-register-open", "false");
-    localStorage.removeItem("nexapos-register-opened-at");
-    localStorage.removeItem("nexapos-opening-amount");
-
-    // Clear the active register session timestamp in React state.
-    setRegisterOpenedAt(null);
-
-    /*
-    Remove the editable closing draft.
-  */
-    localStorage.removeItem("nexapos-closing-draft");
-    setClosingDraft(emptyClosingDraft);
-
-    /*
-    Clear active-day transactions only after the Z Report
-    has captured and archived them.
-  */
-    setTransactions([]);
-    localStorage.setItem("nexapos-transactions", JSON.stringify([]));
-
-    setCart([]);
-    resetPaymentFlow();
-
-    setClosingAmount("");
-    setOpeningAmount("200.00");
-
-    setScreen("zcomplete");
   };
 
   if (screen === "login") {
@@ -4347,28 +4570,13 @@ export default function App() {
 
           {/* ACTION */}
 
-          {isZ ? (
-            <button
-              type="button"
-              onClick={() => {
-                setRegisterOpen(false);
-                setDayClosed(true);
-
-                setScreen("control");
-              }}
-              className="mt-8 w-full rounded-xl bg-purple-700 hover:bg-purple-600 py-5 font-bold text-xl"
-            >
-              Finalize Z Report and Close Day
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setScreen("control")}
-              className="mt-8 w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-5 font-bold text-xl"
-            >
-              Return Without Changes
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setScreen("control")}
+            className="mt-8 w-full rounded-xl bg-blue-600 py-5 font-bold text-xl hover:bg-blue-500"
+          >
+            Return to Register Control
+          </button>
         </div>
       </Shell>
     );
