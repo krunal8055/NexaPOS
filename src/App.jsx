@@ -2682,7 +2682,7 @@ export default function App() {
 
     // Existing read-only preflight try/catch continues below.
 
-    // TEMPORARY: Read-only PostgreSQL preflight.
+    // Refresh PostgreSQL sales before Z Report finalization.
     try {
       const freshSales = await refreshDatabaseSales();
 
@@ -2712,21 +2712,6 @@ export default function App() {
       );
 
       const zTransactionCount = zReportTransactions.length;
-
-      const zTotalCollected = roundMoney(
-        zReportTransactions.reduce(
-          (sum, transaction) => sum + Number(transaction.total || 0),
-          0,
-        ),
-      );
-
-      console.log("Z REPORT FINANCIAL SNAPSHOT", {
-        grossSales: zGrossSales,
-        hstCollected: zTax,
-        bottleDeposits: zDeposits,
-        transactionCount: zTransactionCount,
-        totalCollected: zTotalCollected,
-      });
 
       // Read-only tender reconciliation from the fresh Z Report snapshot.
       const getZReportTenderTotal = (method) =>
@@ -2790,17 +2775,6 @@ export default function App() {
         ),
       );
 
-      console.log("Z REPORT TENDER SNAPSHOT", {
-        cashSales: zCashSales,
-        debitSales: zDebitSales,
-        giftCardSales: zGiftCardSales,
-        creditAppliedSales: zCreditAppliedSales,
-        creditSurcharges: zCreditSurcharges,
-        creditSales: zCreditSales,
-        mixedTenderTransactions: zMixedTenderCount,
-        cashRounding: zCashRounding,
-      });
-
       // Read-only Z Report cash reconciliation.
       const zLottoPayouts = roundMoney(
         zReportTransactions.reduce(
@@ -2842,19 +2816,7 @@ export default function App() {
 
       const zCashVariance = roundMoney(countedClosingCash - zExpectedCash);
 
-      console.log("Z REPORT CASH RECONCILIATION", {
-        openingFloat: Number(openingAmount || 0),
-        cashSales: zCashSales,
-        cashRounding: zCashRounding,
-        lottoPayouts: zLottoPayouts,
-        scratchPayouts: zScratchPayouts,
-        expectedDrawerCash: zExpectedCash,
-        countedDrawerCash: countedClosingCash,
-        variance: zCashVariance,
-      });
-
-      // TEMPORARY: Build a read-only Z Report preview.
-      // No report is saved and no transactions are cleared.
+      // Build the Z Report snapshot for backend validation and finalization.
       let zReportPreview = {
         id: `Z-PREVIEW-${Date.now()}`,
         generatedAt: new Date().toISOString(),
@@ -3003,8 +2965,8 @@ export default function App() {
         );
       }
 
-      // TEMPORARY: Preserve a validated Z Report snapshot for recovery.
-      // This does not finalize the register or create a database Z Report.
+      // Preserve the validated snapshot for safe retries and recovery.
+      // PostgreSQL finalization occurs only after all checks pass.
       const pendingZReportKey = `nexapos-pending-zreport-${sessionId}`;
 
       const existingPendingSnapshot = localStorage.getItem(pendingZReportKey);
@@ -3036,14 +2998,6 @@ export default function App() {
       } else {
         localStorage.setItem(pendingZReportKey, JSON.stringify(zReportPreview));
       }
-
-      console.log("Z REPORT RECOVERY SNAPSHOT", {
-        sessionId,
-        reportId: zReportPreview.id,
-        closedAt: zReportPreview.closedAt,
-        transactionCount: zReportPreview.transactions.length,
-        reusedExistingSnapshot: Boolean(existingPendingSnapshot),
-      });
 
       // Prevent finalization if current-session transactions changed
       // after the saved Z Report snapshot was created.
@@ -3151,8 +3105,7 @@ export default function App() {
         reusedSnapshot: Boolean(existingPendingSnapshot),
       });
 
-      // PostgreSQL finalization is prepared but not enabled yet.
-      // The snapshot has already passed backend validation.
+      // Submit the validated Z Report snapshot for PostgreSQL finalization.
       const submitValidatedZReport = async () => {
         // Save recovery information BEFORE requesting database finalization.
         const recoveryKey = `nexapos-zreport-recovery-${sessionId}`;
@@ -3189,22 +3142,7 @@ export default function App() {
         return confirmedReport;
       };
 
-      console.log("Z REPORT PREVIEW", {
-        reportId: zReportPreview.id,
-        transactionCount: zReportPreview.transactionCount,
-        grossSales: zReportPreview.grossSales,
-        hstCollected: zReportPreview.hstCollected,
-        bottleDeposits: zReportPreview.bottleDeposits,
-        cashSales: zReportPreview.cashSales,
-        expectedDrawerCash: zReportPreview.expectedDrawerCash,
-        countedDrawerCash: zReportPreview.countedDrawerCash,
-        variance: zReportPreview.variance,
-        archivedSaleIds: zReportPreview.transactions.map(
-          (transaction) => transaction.id,
-        ),
-      });
-
-      // TEMPORARY: Validate the complete Z Report preview.
+      // Inspect the required Z Report fields and transaction consistency.
       const requiredZReportFields = [
         "id",
         "generatedAt",
@@ -3252,23 +3190,44 @@ export default function App() {
       const hasDuplicateSales =
         new Set(previewSaleIds).size !== previewSaleIds.length;
 
-      console.log("Z REPORT PREVIEW VALIDATION", {
-        missingFields: missingZReportFields,
-        duplicateSales: hasDuplicateSales,
-        transactionCountMatches:
-          zReportPreview.transactionCount ===
-          zReportPreview.transactions.length,
-        expectedDrawerMatches:
-          Math.abs(zReportPreview.expectedDrawerCash - zExpectedCash) < 0.001,
-        varianceMatches:
-          Math.abs(
-            zReportPreview.variance -
-              (zReportPreview.countedDrawerCash -
-                zReportPreview.expectedDrawerCash),
-          ) < 0.001,
-      });
+      // Block invalid Z Report snapshots before database finalization.
+      if (missingZReportFields.length > 0) {
+        throw new Error(
+          `Z Report is missing required fields: ${missingZReportFields.join(", ")}`,
+        );
+      }
 
-      // TEMPORARY: Check whether preview sales already exist in archived Z Reports.
+      if (hasDuplicateSales) {
+        throw new Error(
+          "Z Report contains duplicate sale IDs. Finalization blocked.",
+        );
+      }
+
+      if (
+        zReportPreview.transactionCount !== zReportPreview.transactions.length
+      ) {
+        throw new Error(
+          "Z Report transaction count does not match the snapshot.",
+        );
+      }
+
+      if (
+        Math.abs(zReportPreview.expectedDrawerCash - zExpectedCash) >= 0.001
+      ) {
+        throw new Error("Z Report expected drawer reconciliation failed.");
+      }
+
+      if (
+        Math.abs(
+          zReportPreview.variance -
+            (zReportPreview.countedDrawerCash -
+              zReportPreview.expectedDrawerCash),
+        ) >= 0.001
+      ) {
+        throw new Error("Z Report cash variance reconciliation failed.");
+      }
+
+      // Inspect whether current-session sales already exist in archived reports.
       const archivedZSaleIds = new Set(
         zReports.flatMap((report) =>
           (report.transactions || [])
@@ -3281,15 +3240,14 @@ export default function App() {
         .map((transaction) => transaction.id)
         .filter((saleId) => archivedZSaleIds.has(saleId));
 
-      console.log("Z REPORT ARCHIVE SAFETY CHECK", {
-        previewTransactionCount: zReportPreview.transactions.length,
-        archivedSaleCount: archivedZSaleIds.size,
-        alreadyArchivedCount: alreadyArchivedSaleIds.length,
-        alreadyArchivedSaleIds,
-      });
+      // Prevent sales from appearing in multiple finalized Z Reports.
+      if (alreadyArchivedSaleIds.length > 0) {
+        throw new Error(
+          `Z Report contains ${alreadyArchivedSaleIds.length} already archived sale(s). Finalization blocked.`,
+        );
+      }
 
-      // TEMPORARY: Compare original local transactions with the
-      // verified active-register Z Report snapshot.
+      // Identify historical transactions excluded from the active session.
       const zReportIds = new Set(
         zReportTransactions.map((transaction) => transaction.id),
       );
@@ -3297,91 +3255,6 @@ export default function App() {
       const excludedLocalTransactions = transactions.filter(
         (transaction) => !zReportIds.has(transaction.id),
       );
-
-      const excludedLocalCash = roundMoney(
-        excludedLocalTransactions.reduce((sum, transaction) => {
-          const payments = getTransactionPaymentLines(transaction);
-
-          return (
-            sum +
-            payments
-              .filter((payment) => payment.method === "Cash")
-              .reduce(
-                (paymentSum, payment) =>
-                  paymentSum + Number(payment.amountApplied || 0),
-                0,
-              )
-          );
-        }, 0),
-      );
-
-      console.log("Z REPORT CASH DIFFERENCE CHECK", {
-        originalLocalTransactions: transactions.length,
-        verifiedSessionTransactions: zReportTransactions.length,
-        excludedLocalTransactions: excludedLocalTransactions.length,
-        excludedLocalCash,
-        originalExpectedCash: expectedCash,
-        verifiedExpectedCash: zExpectedCash,
-        difference: roundMoney(expectedCash - zExpectedCash),
-      });
-
-      // TEMPORARY: Reconcile excluded local cash adjustments.
-      const excludedCashRounding = roundMoney(
-        excludedLocalTransactions.reduce(
-          (sum, transaction) => sum + Number(transaction.cashRounding || 0),
-          0,
-        ),
-      );
-
-      const excludedLottoPayouts = roundMoney(
-        excludedLocalTransactions.reduce(
-          (sum, transaction) =>
-            sum +
-            (transaction.items || [])
-              .filter((item) => item.type === "lotto-pay")
-              .reduce(
-                (itemSum, item) =>
-                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
-                0,
-              ),
-          0,
-        ),
-      );
-
-      const excludedScratchPayouts = roundMoney(
-        excludedLocalTransactions.reduce(
-          (sum, transaction) =>
-            sum +
-            (transaction.items || [])
-              .filter((item) => item.type === "scratch-pay")
-              .reduce(
-                (itemSum, item) =>
-                  itemSum + Number(item.price || 0) * Number(item.qty || 0),
-                0,
-              ),
-          0,
-        ),
-      );
-
-      console.log("Z REPORT EXCLUDED CASH ADJUSTMENTS", {
-        excludedCashRounding,
-        excludedLottoPayouts,
-        excludedScratchPayouts,
-        totalExcludedCashImpact: roundMoney(
-          excludedLocalCash +
-            excludedCashRounding +
-            excludedLottoPayouts +
-            excludedScratchPayouts,
-        ),
-        remainingDifference: roundMoney(
-          expectedCash -
-            zExpectedCash -
-            excludedLocalCash -
-            excludedCashRounding -
-            excludedLottoPayouts -
-            excludedScratchPayouts,
-        ),
-      });
 
       // TEMPORARY: Classify transactions excluded from the Z Report.
       const sessionOpeningTime = new Date(registerOpenedAt).getTime();
@@ -3448,53 +3321,8 @@ export default function App() {
         .map((transaction) => transaction.id)
         .filter(Boolean);
 
-      const uniqueZReportSaleIds = new Set(zReportSaleIds);
-
-      console.log("Z REPORT SNAPSHOT CHECK", {
-        transactionCount: zReportTransactions.length,
-        uniqueSaleIds: uniqueZReportSaleIds.size,
-        duplicateSaleIds: zReportSaleIds.length - uniqueZReportSaleIds.size,
-
-        totalCollected: roundMoney(
-          zReportTransactions.reduce(
-            (sum, transaction) => sum + Number(transaction.total || 0),
-            0,
-          ),
-        ),
-
-        saleIds: zReportSaleIds,
-      });
-
       // Inspect completed PostgreSQL sales for this register session.
       const openingTime = new Date(registerOpenedAt).getTime();
-
-      const activeRegisterSales = freshSales.filter((sale) => {
-        const completedTime = new Date(
-          sale.completedAt || sale.createdAt,
-        ).getTime();
-
-        return (
-          sale.status === "COMPLETED" &&
-          sale.storeId === activeStore.id &&
-          sale.registerId === activeRegister.id &&
-          Number.isFinite(openingTime) &&
-          Number.isFinite(completedTime) &&
-          completedTime >= openingTime
-        );
-      });
-
-      console.log("Z REPORT ACTIVE REGISTER SALES", {
-        totalPostgresSales: freshSales.length,
-        activeRegisterSales: activeRegisterSales.length,
-        saleIds: activeRegisterSales.map((sale) => sale.id),
-      });
-
-      console.log("Z REPORT PREFLIGHT", {
-        postgresSalesRetrieved: freshSales.length,
-        activeStoreId: activeStore.id,
-        activeRegisterId: activeRegister.id,
-        registerOpenedAt,
-      });
 
       // SAFETY SWITCH: Enable only for the controlled finalization test.
       const ENABLE_Z_FINALIZATION = true;
@@ -3514,16 +3342,6 @@ export default function App() {
 
         return;
       }
-
-      // FINAL PREFLIGHT: Inspect the exact transactions
-      // selected for PostgreSQL Z Report finalization.
-      console.log("Z REPORT FINAL TRANSACTION CHECK", {
-        sessionId,
-        transactionCount: zReportPreview.transactions.length,
-        transactionIds: zReportPreview.transactions.map(
-          (transaction) => transaction.id,
-        ),
-      });
 
       // Submit the saved snapshot to PostgreSQL.
       // Local synchronization runs only after database confirmation.
@@ -3549,7 +3367,8 @@ export default function App() {
       setZFinalizing(false);
     }
 
-    // TEMPORARY: Stop before creating or archiving the Z Report.
+    // The PostgreSQL-backed finalization flow handles report creation
+    // and transaction archiving. Do not execute legacy finalization logic.
     return;
   };
 
