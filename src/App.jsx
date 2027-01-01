@@ -484,6 +484,34 @@ export default function App() {
       }
 
       if (result.status === "NOT_FOUND" && result.processed === false) {
+        // Determine whether the original register session still permits recovery.
+        if (snapshot.sessionId) {
+          const recoverySession = await getRegisterSession(snapshot.sessionId);
+
+          if (
+            recoverySession.id !== snapshot.sessionId ||
+            recoverySession.storeId !== snapshot.storeId ||
+            recoverySession.registerId !== snapshot.registerId ||
+            recoverySession.status !== "OPEN" ||
+            recoverySession.closedAt !== null ||
+            recoverySession.zReport !== null
+          ) {
+            setRecoveryStatus({
+              saleId: snapshot.saleId,
+              status: "REGISTER_SESSION_NOT_OPEN",
+              canRetry: false,
+            });
+
+            setCheckoutError(
+              "The original PostgreSQL register session is no longer OPEN. " +
+                "Inventory has not been processed. " +
+                "Automatic recovery is blocked. Manual reconciliation is required.",
+            );
+
+            return;
+          }
+        }
+
         setRecoveryStatus({
           saleId: snapshot.saleId,
           status: "INVENTORY_NOT_FOUND",
@@ -1061,10 +1089,10 @@ export default function App() {
   };
 
   const isCheckoutLocked = () =>
+    !registerSessionVerified ||
     checkoutInProgress.current ||
     pendingSaleId.current !== null ||
     paymentComplete;
-
   const roundMoney = (value) => Number(Number(value || 0).toFixed(2));
   const roundCash = (value) => {
     return Math.round(Math.round(Number(value || 0) * 100) / 5) * 0.05;
@@ -1081,6 +1109,9 @@ export default function App() {
   const [registerOpen, setRegisterOpen] = useState(() => {
     return localStorage.getItem("nexapos-register-open") === "true";
   });
+
+  // PostgreSQL must confirm the register before checkout is permitted.
+  const [registerSessionVerified, setRegisterSessionVerified] = useState(false);
 
   const [registerOpenedAt, setRegisterOpenedAt] = useState(() => {
     return localStorage.getItem("nexapos-register-opened-at") || null;
@@ -1851,6 +1882,27 @@ export default function App() {
       return;
     }
 
+    // PostgreSQL must have verified this register session.
+    if (!registerOpen || !registerSessionVerified) {
+      setCheckoutError(
+        "Checkout is blocked because the PostgreSQL register session " +
+          "has not been verified as OPEN. Return to Register Control " +
+          "and verify the register before processing a sale.",
+      );
+      return;
+    }
+
+    const checkoutSessionId = localStorage.getItem(
+      "nexapos-register-session-id",
+    );
+
+    if (!checkoutSessionId) {
+      setCheckoutError(
+        "No PostgreSQL register session is linked. Checkout cannot continue.",
+      );
+      return;
+    }
+
     setCheckoutError("");
     if (productsLoading || productsError || unavailableCartItems.length > 0) {
       return;
@@ -1960,19 +2012,6 @@ export default function App() {
       }));
 
     if (!pendingCheckout.current) {
-      const checkoutSessionId = localStorage.getItem(
-        "nexapos-register-session-id",
-      );
-
-      if (!checkoutSessionId) {
-        setCheckoutError(
-          "No PostgreSQL register session is linked. Checkout cannot continue.",
-        );
-        checkoutInProgress.current = false;
-        setCheckoutSaving(false);
-        return;
-      }
-
       pendingCheckout.current = {
         version: 2,
         saleId,
@@ -2007,6 +2046,39 @@ export default function App() {
     checkoutInProgress.current = true;
     setCheckoutSaving(true);
     setCheckoutError("");
+
+    // Verify the original PostgreSQL session before processing any sale.
+    // This also protects special-only transactions.
+    try {
+      const checkoutSession = await getRegisterSession(
+        pendingCheckout.current.sessionId,
+      );
+
+      if (
+        checkoutSession.id !== pendingCheckout.current.sessionId ||
+        checkoutSession.storeId !== pendingCheckout.current.storeId ||
+        checkoutSession.registerId !== pendingCheckout.current.registerId ||
+        checkoutSession.status !== "OPEN" ||
+        checkoutSession.closedAt !== null ||
+        checkoutSession.zReport !== null
+      ) {
+        throw new Error(
+          "The PostgreSQL register session is no longer OPEN. Checkout blocked.",
+        );
+      }
+    } catch (error) {
+      console.error("Checkout register verification failed:", error);
+
+      setRegisterSessionVerified(false);
+      setCheckoutError(
+        error.message || "Unable to verify the PostgreSQL register session.",
+      );
+
+      checkoutInProgress.current = false;
+      setCheckoutSaving(false);
+
+      return;
+    }
 
     try {
       // Special-only transactions have no database inventory items.
@@ -2536,12 +2608,47 @@ export default function App() {
 
         if (cancelled) return;
 
-        // The register is still open. Nothing needs recovering.
-        if (session.status === "OPEN" && !session.zReport) {
-          console.log("Z REPORT STARTUP CHECK", {
+        // Restore the browser register state from PostgreSQL.
+        // PostgreSQL is authoritative for an existing register session.
+        if (
+          session.status === "OPEN" &&
+          session.closedAt === null &&
+          !session.zReport
+        ) {
+          if (
+            session.storeId !== activeStore.id ||
+            session.registerId !== activeRegister.id
+          ) {
+            throw new Error(
+              "PostgreSQL register session does not match this register.",
+            );
+          }
+
+          const confirmedOpeningAmount = Number(session.openingFloat).toFixed(
+            2,
+          );
+
+          // Persist the confirmed PostgreSQL register state.
+          localStorage.setItem("nexapos-register-open", "true");
+          localStorage.setItem("nexapos-register-opened-at", session.openedAt);
+          localStorage.setItem(
+            "nexapos-opening-amount",
+            confirmedOpeningAmount,
+          );
+
+          // Restore React state.
+          setRegisterOpen(true);
+          setDayClosed(false);
+          setRegisterOpenedAt(session.openedAt);
+          setOpeningAmount(confirmedOpeningAmount);
+
+          // PostgreSQL confirmed this exact register session is OPEN.
+          setRegisterSessionVerified(true);
+
+          console.log("REGISTER SESSION RESTORED FROM POSTGRESQL", {
             sessionId,
-            status: "OPEN",
-            recoveryNeeded: false,
+            status: session.status,
+            openingFloat: confirmedOpeningAmount,
           });
 
           return;
@@ -2574,7 +2681,10 @@ export default function App() {
           "PostgreSQL register session is in an inconsistent state.",
         );
       } catch (error) {
-        console.error("Z Report startup recovery failed:", error);
+        // Fail closed when PostgreSQL cannot verify the register session.
+        setRegisterSessionVerified(false);
+
+        console.error("Register session startup verification failed:", error);
       }
     };
 
@@ -2688,6 +2798,7 @@ export default function App() {
     localStorage.removeItem("nexapos-closing-draft");
 
     setRegisterOpen(false);
+    setRegisterSessionVerified(false);
     setDayClosed(true);
     setRegisterOpenedAt(null);
     setClosingDraft(emptyClosingDraft);
@@ -3585,6 +3696,10 @@ export default function App() {
                 setRegisterOpenedAt(openedAt);
                 setRegisterOpen(true);
                 setDayClosed(false);
+
+                // PostgreSQL successfully created the new OPEN session.
+                setRegisterSessionVerified(true);
+
                 setScreen("pos");
               } catch (error) {
                 console.error("Register opening failed:", error);
